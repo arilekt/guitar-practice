@@ -1,0 +1,11 @@
+node_modules/
+.next/
+out/
+.env
+.env.local
+.env.*.local
+.data/
+public/dev-audio/
+*.mp3
+*.tsbuildinfo
+next-env.d.ts

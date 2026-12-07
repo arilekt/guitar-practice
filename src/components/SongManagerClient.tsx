@@ -1,0 +1,708 @@
+"use client";
+
+import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import {
+  Plus,
+  Search,
+  Copy,
+  Trash2,
+  Play,
+  Upload,
+  Music2,
+  HardDrive,
+  Save,
+  Sparkles,
+  FileAudio,
+  CheckCircle2,
+} from "lucide-react";
+import type { ChordEvent, MediaType, Song, StrumPatternId } from "@/types/studio";
+import { parseChordSheet } from "@/lib/chord-parser";
+import { STRUM_PATTERNS } from "@/lib/strum-patterns";
+import {
+  createSong,
+  deleteLocalMedia,
+  deleteSong,
+  duplicateSong,
+  getLocalMedia,
+  listSongs,
+  saveBackingTrack,
+  saveVocalStem,
+  updateSong,
+} from "@/lib/local-db";
+import { withBasePath } from "@/lib/asset-path";
+import { extractWaveformPeaks, type WaveformData } from "@/lib/audio/backing-engine";
+import { TapToSyncEditor } from "@/components/TapToSyncEditor";
+import { GuitarTunerPanel } from "@/components/GuitarTunerPanel";
+
+const DEFAULT_TEMPLATE = `[Verse 1]
+[C]พิมพ์เนื้อเพลงพร้อมคอร์ด [G]ในวงเล็บเหลี่ยม
+[Am]หรือวางบรรทัดคอร์ดด้านบน [F]แล้ววางเนื้อร้องบรรทัดล่างก็ได้
+
+[Chorus]
+C          G
+ระบบจะแยกคอร์ดอัตโนมัติ
+Am         F          G        C
+พร้อมส่งเข้าโหมด Tap-to-Sync และ Blueprint Studio`;
+
+export function SongManagerClient() {
+  const [songs, setSongs] = useState<Song[]>([]);
+  const [search, setSearch] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // Load songs from IndexedDB on mount
+  useEffect(() => {
+    let cancelled = false;
+    listSongs().then((loaded) => {
+      if (cancelled) return;
+      setSongs(loaded);
+      setSelectedId((prev) => prev ?? loaded[0]?.id ?? null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Editor form state
+  const [title, setTitle] = useState("");
+  const [artist, setArtist] = useState("");
+  const [bpm, setBpm] = useState(84);
+  const [transpose, setTranspose] = useState(0);
+  const [strumPattern, setStrumPattern] = useState<StrumPatternId>("pop");
+  const [rawChordText, setRawChordText] = useState("");
+  const [mediaType, setMediaType] = useState<MediaType>("none");
+  const [chordEvents, setChordEvents] = useState<ChordEvent[]>([]);
+
+  // Local IndexedDB media state
+  const [backingBlob, setBackingBlob] = useState<Blob | null>(null);
+  const [backingName, setBackingName] = useState<string>("");
+  const [vocalName, setVocalName] = useState<string>("");
+  const [waveform, setWaveform] = useState<WaveformData | null>(null);
+  const [decodingAudio, setDecodingAudio] = useState(false);
+
+  const [saving, setSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"chords" | "sync" | "tuner">("chords");
+
+  const selectedSong = useMemo(
+    () => songs.find((s) => s.id === selectedId) ?? null,
+    [songs, selectedId]
+  );
+
+  // Sync form when selectedSong changes
+  useEffect(() => {
+    if (!selectedSong) return;
+    setTitle(selectedSong.title);
+    setArtist(selectedSong.artist ?? "");
+    setBpm(selectedSong.bpm);
+    setTranspose(selectedSong.transpose);
+    setStrumPattern((selectedSong.strumPattern as StrumPatternId) || "pop");
+    setRawChordText(selectedSong.rawChordText);
+    setMediaType(selectedSong.mediaType === "youtube" ? "none" : selectedSong.mediaType);
+    setChordEvents(selectedSong.chordEvents ?? []);
+    setStatusMsg(null);
+
+    let cancelled = false;
+    getLocalMedia(selectedSong.id).then(async (asset) => {
+      if (cancelled) return;
+      let blob = asset?.backingTrackBlob ?? null;
+      let name = asset?.backingTrackName ?? "";
+
+      if (!blob && selectedSong.title.includes("แพ้ทาง")) {
+        try {
+          const res = await fetch(withBasePath("/dev-audio/pae-tang.mp3"));
+          if (res.ok) {
+            const fetched = await res.blob();
+            await saveBackingTrack(
+              selectedSong.id,
+              fetched,
+              "แพ้ทาง - LABANOON.mp3",
+              "audio/mpeg"
+            );
+            blob = fetched;
+            name = "แพ้ทาง - LABANOON.mp3";
+            if (!cancelled) setMediaType("local-audio");
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (cancelled) return;
+      if (blob) {
+        setBackingBlob(blob);
+        setBackingName(name || "Local Backing Track");
+        setVocalName(asset?.vocalStemName ?? "");
+        setDecodingAudio(true);
+        try {
+          const wf = await extractWaveformPeaks(blob, 700);
+          if (!cancelled) setWaveform(wf);
+        } catch {
+          if (!cancelled) setWaveform(null);
+        } finally {
+          if (!cancelled) setDecodingAudio(false);
+        }
+      } else {
+        setBackingBlob(null);
+        setBackingName("");
+        setVocalName(asset?.vocalStemName ?? "");
+        setWaveform(null);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSong]);
+
+  // Live smart parser preview
+  const parsed = useMemo(
+    () => parseChordSheet(rawChordText, bpm, chordEvents),
+    [rawChordText, bpm, chordEvents]
+  );
+
+  const filteredSongs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return songs;
+    return songs.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        (s.artist ?? "").toLowerCase().includes(q) ||
+        s.uniqueChords.some((c) => c.toLowerCase().includes(q))
+    );
+  }, [songs, search]);
+
+  const handleCreateSong = async () => {
+    setSaving(true);
+    try {
+      const created = await createSong({
+        title: "เพลงใหม่ (Untitled)",
+        artist: "",
+        bpm: 84,
+        transpose: 0,
+        strumPattern: "pop",
+        rawChordText: DEFAULT_TEMPLATE,
+        mediaType: "none",
+      });
+      setSongs((prev) => [created, ...prev]);
+      setSelectedId(created.id);
+      setStatusMsg("สร้างเพลงใหม่แล้ว");
+    } catch {
+      setStatusMsg("สร้างเพลงไม่สำเร็จ");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveSong = async (overrideEvents?: ChordEvent[]) => {
+    if (!selectedId) return;
+    setSaving(true);
+    try {
+      const eventsToSave = overrideEvents ?? parsed.chordEvents;
+      const updated = await updateSong(selectedId, {
+        title,
+        artist: artist || null,
+        bpm,
+        transpose,
+        strumPattern,
+        rawChordText,
+        uniqueChords: parsed.uniqueChords,
+        chordEvents: eventsToSave,
+        mediaType,
+        youtubeUrl: null,
+      });
+      if (!updated) throw new Error("Update failed");
+      setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      setChordEvents(updated.chordEvents);
+      setStatusMsg("บันทึกข้อมูลและ Timestamps เรียบร้อย");
+    } catch {
+      setStatusMsg("บันทึกไม่สำเร็จ");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDuplicate = async (id: string) => {
+    const copy = await duplicateSong(id);
+    if (!copy) return;
+    setSongs((prev) => [copy, ...prev]);
+    setSelectedId(copy.id);
+  };
+
+  const handleDelete = async (id: string) => {
+    const ok = await deleteSong(id);
+    if (!ok) return;
+    await deleteLocalMedia(id);
+    setSongs((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      if (selectedId === id) {
+        setSelectedId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+  };
+
+  const handleBackingFileUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedId) return;
+
+    const nextType: MediaType = file.type.startsWith("video/")
+      ? "local-video"
+      : "local-audio";
+
+    await saveBackingTrack(selectedId, file, file.name, file.type);
+    setBackingBlob(file);
+    setBackingName(file.name);
+    setMediaType(nextType);
+    setDecodingAudio(true);
+
+    try {
+      const wf = await extractWaveformPeaks(file, 700);
+      setWaveform(wf);
+      setStatusMsg(`โหลดไฟล์ ${file.name} ลง IndexedDB แล้ว (${wf.durationSec.toFixed(1)}s)`);
+    } catch {
+      setWaveform(null);
+      setStatusMsg("บันทึกไฟล์แล้ว แต่ไม่สามารถ decode waveform จากไฟล์นี้ได้");
+    } finally {
+      setDecodingAudio(false);
+    }
+  };
+
+  const handleVocalStemUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedId) return;
+    await saveVocalStem(selectedId, file, file.name);
+    setVocalName(file.name);
+    setStatusMsg(`บันทึก Vocal Stem (${file.name}) สำหรับ A/B Compare แล้ว`);
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#0b0c0e] text-[#f5f5f4]">
+      {/* Studio Top Header */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#101216]/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#181b21]">
+              <Music2 className="h-5 w-5 text-amber-400" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold tracking-tight text-stone-100">
+                Guitar Studio
+              </h1>
+              <p className="text-xs text-zinc-400 leading-tight">
+                คลังเพลง · แยกคอร์ด · Tap-to-Sync
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-mono border border-white/10 bg-[#181b21] text-zinc-400">
+              <HardDrive className="h-3 w-3" />
+              Local Browser DB
+            </span>
+
+            {selectedId && (
+              <Link
+                href={`/play?id=${encodeURIComponent(selectedId)}`}
+                className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                เข้าห้องซ้อม
+              </Link>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Main 2-Column Workspace */}
+      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-[296px_1fr]">
+        {/* Left Sidebar: Song Library */}
+        <aside className="studio-surface rounded-2xl p-3.5 flex flex-col gap-3 lg:h-[calc(100vh-92px)] lg:sticky lg:top-[76px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-zinc-300">
+              คลังเพลง ({songs.length})
+            </span>
+            <button
+              type="button"
+              onClick={handleCreateSong}
+              disabled={saving}
+              className="cursor-pointer inline-flex items-center gap-1 rounded-lg bg-[#1b1e24] border border-white/10 px-2.5 py-1.5 text-xs font-medium text-amber-400 hover:border-amber-500/40 hover:bg-amber-500/10 transition-colors"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              เพิ่มเพลง
+            </button>
+          </div>
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-500" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="ค้นหาชื่อเพลง, ศิลปิน, คอร์ด..."
+              className="w-full rounded-lg border border-white/10 bg-[#0e1013] py-2 pl-9 pr-3 text-xs text-stone-100 placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+            {filteredSongs.map((song) => {
+              const active = song.id === selectedId;
+              return (
+                <div
+                  key={song.id}
+                  onClick={() => setSelectedId(song.id)}
+                  className={`group cursor-pointer rounded-xl border p-3 transition-colors ${
+                    active
+                      ? "border-amber-500/60 bg-amber-500/10"
+                      : "border-white/[0.06] bg-[#0e1013] hover:border-white/15"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-semibold text-stone-100">
+                        {song.title}
+                      </div>
+                      <div className="truncate text-xs text-zinc-400">
+                        {song.artist || "ไม่ระบุศิลปิน"} ·{" "}
+                        <span className="font-mono text-zinc-300 tabular-nums">
+                          {song.bpm} BPM
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDuplicate(song.id);
+                        }}
+                        className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-stone-100"
+                        title="ทำสำเนา"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDelete(song.id);
+                        }}
+                        className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-rose-500/15 hover:text-rose-400"
+                        title="ลบเพลง"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {song.uniqueChords.slice(0, 6).map((ch) => (
+                      <span
+                        key={ch}
+                        className="rounded bg-[#181b21] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 border border-white/[0.06]"
+                      >
+                        {ch}
+                      </span>
+                    ))}
+                    {song.uniqueChords.length > 6 && (
+                      <span className="text-[10px] font-mono text-zinc-500">
+                        +{song.uniqueChords.length - 6}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+            {filteredSongs.length === 0 && (
+              <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-zinc-500">
+                ไม่พบเพลงที่ค้นหา
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Right Workspace: Tabbed Song Prep Studio */}
+        <section className="space-y-4">
+          {!selectedSong ? (
+            <div className="studio-surface rounded-2xl p-12 text-center space-y-3">
+              <p className="text-sm text-zinc-400">
+                เลือกเพลงจากด้านซ้าย หรือสร้างเพลงใหม่เพื่อเริ่มซ้อม
+              </p>
+              <button
+                type="button"
+                onClick={handleCreateSong}
+                className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+              >
+                <Plus className="h-4 w-4" />
+                สร้างเพลงแรก
+              </button>
+            </div>
+          ) : (
+            <>
+              {/* Workspace Tab Bar + Global Save Action */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center rounded-xl border border-white/[0.08] bg-[#131519] p-1 text-xs">
+                  {(
+                    [
+                      { id: "chords", label: "เนื้อเพลงและคอร์ด" },
+                      { id: "sync", label: "ไฟล์เสียง & Tap-to-Sync" },
+                      { id: "tuner", label: "ตั้งสายกีตาร์" },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`cursor-pointer rounded-lg px-3.5 py-2 font-medium transition-colors ${
+                        activeTab === tab.id
+                          ? "bg-[#232730] text-amber-400 font-semibold"
+                          : "text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  {statusMsg && (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-emerald-400">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {statusMsg}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveSong()}
+                    disabled={saving}
+                    className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {saving ? "กำลังบันทึก..." : "บันทึกเพลง"}
+                  </button>
+                </div>
+              </div>
+
+              {/* TAB 1: Metadata & Smart Chord Parser */}
+              {activeTab === "chords" && (
+                <div className="studio-surface rounded-2xl p-4 sm:p-5 space-y-5">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-zinc-400">ชื่อเพลง</span>
+                      <input
+                        type="text"
+                        value={title}
+                        onChange={(e) => setTitle(e.target.value)}
+                        className="w-full rounded-lg border border-white/10 bg-[#0e1013] px-3 py-2 text-sm text-stone-100 focus:border-amber-500 focus:outline-none"
+                      />
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-zinc-400">ศิลปิน</span>
+                      <input
+                        type="text"
+                        value={artist}
+                        onChange={(e) => setArtist(e.target.value)}
+                        className="w-full rounded-lg border border-white/10 bg-[#0e1013] px-3 py-2 text-sm text-stone-100 focus:border-amber-500 focus:outline-none"
+                      />
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1.5">
+                        <span className="text-xs font-medium text-zinc-400">BPM</span>
+                        <input
+                          type="number"
+                          min={40}
+                          max={220}
+                          value={bpm}
+                          onChange={(e) => setBpm(parseInt(e.target.value, 10) || 84)}
+                          className="w-full rounded-lg border border-white/10 bg-[#0e1013] px-3 py-2 font-mono text-sm text-amber-400 tabular-nums focus:border-amber-500 focus:outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1.5">
+                        <span className="text-xs font-medium text-zinc-400">Transpose</span>
+                        <input
+                          type="number"
+                          min={-11}
+                          max={11}
+                          value={transpose}
+                          onChange={(e) =>
+                            setTranspose(parseInt(e.target.value, 10) || 0)
+                          }
+                          className="w-full rounded-lg border border-white/10 bg-[#0e1013] px-3 py-2 font-mono text-sm text-stone-200 tabular-nums focus:border-amber-500 focus:outline-none"
+                        />
+                      </label>
+                    </div>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-zinc-400">จังหวะดีดเริ่มต้น</span>
+                      <select
+                        value={strumPattern}
+                        onChange={(e) =>
+                          setStrumPattern(e.target.value as StrumPatternId)
+                        }
+                        className="w-full rounded-lg border border-white/10 bg-[#0e1013] px-3 py-2 text-sm text-stone-100 focus:border-amber-500 focus:outline-none"
+                      >
+                        {Object.values(STRUM_PATTERNS).map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label} ({p.description})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Raw Chord Input + Live Parsed Preview */}
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
+                          <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                          เนื้อเพลงและคอร์ด ([C] หรือคอร์ดบนบรรทัด)
+                        </span>
+                        <span className="font-mono text-xs text-amber-400 tabular-nums">
+                          {parsed.chordEvents.length} events
+                        </span>
+                      </div>
+                      <textarea
+                        rows={14}
+                        value={rawChordText}
+                        onChange={(e) => setRawChordText(e.target.value)}
+                        className="w-full rounded-xl border border-white/10 bg-[#0e1013] p-3.5 font-mono text-xs leading-relaxed text-stone-100 focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-zinc-300">
+                          คอร์ดที่ตรวจพบ ({parsed.uniqueChords.length})
+                        </span>
+                        <div className="flex flex-wrap gap-1">
+                          {parsed.uniqueChords.map((c) => (
+                            <span
+                              key={c}
+                              className="rounded-md bg-amber-500/15 px-2 py-0.5 font-mono text-xs font-semibold text-amber-400"
+                            >
+                              {c}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="h-[314px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#0e1013] p-4 space-y-3 text-sm">
+                        {parsed.lines.map((line) =>
+                          line.isSectionHeader ? (
+                            <div
+                              key={line.lineIndex}
+                              className="font-mono text-[11px] uppercase tracking-wider text-zinc-500 pt-1"
+                            >
+                              [{line.sectionLabel}]
+                            </div>
+                          ) : (
+                            <div
+                              key={line.lineIndex}
+                              className="flex flex-wrap items-end gap-x-1 gap-y-1 leading-snug"
+                            >
+                              {line.segments.map((seg) => (
+                                <span
+                                  key={`${line.lineIndex}-${seg.segmentIndex}`}
+                                  className="inline-flex flex-col"
+                                >
+                                  {seg.chord && (
+                                    <span className="font-mono text-xs font-bold text-amber-400">
+                                      {seg.chord}
+                                    </span>
+                                  )}
+                                  <span className="text-stone-100 whitespace-pre">
+                                    {seg.lyric || " "}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 2: Media Pipeline + Tap-to-Sync Editor */}
+              {activeTab === "sync" && (
+                <div className="space-y-4">
+                  <div className="studio-surface rounded-2xl p-4 sm:p-5 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-stone-100">
+                          ไฟล์เสียง Backing Track (เก็บในเครื่องผ่าน IndexedDB)
+                        </h3>
+                        <p className="text-xs text-zinc-400">
+                          รองรับ MP3 / WAV / MP4 สำหรับตัดเสียงร้องและอัดเสียง 2 แทร็กแบบออฟไลน์
+                        </p>
+                      </div>
+                      <span className="rounded-full border border-white/10 bg-[#0e1013] px-2.5 py-1 font-mono text-[11px] text-zinc-400">
+                        {backingBlob ? "พร้อมใช้งาน" : "ยังไม่ได้เลือกไฟล์"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-white/15 bg-[#0e1013] p-3.5 hover:border-amber-500/60 transition-colors">
+                        <Upload className="h-5 w-5 text-amber-400 shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-stone-100">
+                            Backing Track (MP3 / WAV / MP4)
+                          </div>
+                          <div className="truncate text-[11px] font-mono text-zinc-400">
+                            {decodingAudio
+                              ? "กำลังถอดรหัส Waveform..."
+                              : backingName || "คลิกเพื่อเลือกไฟล์เพลงจากเครื่อง"}
+                          </div>
+                        </div>
+                        <input
+                          type="file"
+                          accept="audio/*,video/mp4"
+                          onChange={handleBackingFileUpload}
+                          className="hidden"
+                        />
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-white/15 bg-[#0e1013] p-3.5 hover:border-emerald-500/50 transition-colors">
+                        <FileAudio className="h-5 w-5 text-emerald-400 shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-stone-100">
+                            Vocal Stem เสริม (ไม่บังคับ)
+                          </div>
+                          <div className="truncate text-[11px] font-mono text-zinc-400">
+                            {vocalName || "อัปโหลด vocals.wav / vocals.mp3 สำหรับ A/B Compare"}
+                          </div>
+                        </div>
+                        <input
+                          type="file"
+                          accept="audio/*"
+                          onChange={handleVocalStemUpload}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <TapToSyncEditor
+                    songId={selectedSong.id}
+                    bpm={bpm}
+                    chordEvents={parsed.chordEvents}
+                    waveform={waveform}
+                    backingBlob={backingBlob}
+                    onEventsChange={setChordEvents}
+                    onSaveToDb={(events) => handleSaveSong(events)}
+                  />
+                </div>
+              )}
+
+              {/* TAB 3: Electric Guitar Tuner */}
+              {activeTab === "tuner" && <GuitarTunerPanel />}
+            </>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}

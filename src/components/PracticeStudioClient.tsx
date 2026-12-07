@@ -1,0 +1,1378 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  ArrowLeft,
+  Play,
+  Pause,
+  RotateCcw,
+  Repeat,
+  Volume2,
+  VolumeX,
+  Guitar,
+  Mic2,
+  Sliders,
+  Radio,
+} from "lucide-react";
+import type { ParsedLine, Song, StrumPatternId, TrackMode } from "@/types/studio";
+import { parseChordSheet } from "@/lib/chord-parser";
+import { getSoloTrackForSong } from "@/lib/tab-presets";
+import {
+  findAnchorFingers,
+  getChordDefinition,
+  transposeChord,
+} from "@/lib/chord-db";
+import {
+  getStrumPattern,
+  STRUM_PATTERNS,
+  strokeSymbol,
+  type StrumStroke,
+} from "@/lib/strum-patterns";
+import { getLocalMedia, saveBackingTrack } from "@/lib/local-db";
+import { withBasePath } from "@/lib/asset-path";
+import {
+  BackingAudioEngine,
+  extractWaveformPeaks,
+  type WaveformData,
+} from "@/lib/audio/backing-engine";
+import {
+  playGuitarString,
+  preloadGuitarSamples,
+  strumChord,
+  unlockAudioContext,
+  type GuitarEffect,
+  type GuitarTone,
+} from "@/lib/audio/strum-synth";
+import { BlueprintChordGuide } from "@/components/BlueprintChordGuide";
+import {
+  HorizontalGuitarStage,
+  TAB_PX_PER_MS,
+} from "@/components/HorizontalGuitarStage";
+import { LiveInputMixerPanel } from "@/components/LiveInputMixerPanel";
+import { GuitarTunerPanel } from "@/components/GuitarTunerPanel";
+
+interface PracticeStudioClientProps {
+  song: Song;
+}
+
+function formatTime(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
+  const [drawer, setDrawer] = useState<"none" | "chords" | "tuner" | "rec" | "synth">("none");
+
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [durationMs, setDurationMs] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState(1.0);
+
+  // Discrete React state (updates ONLY when chord/beat/line/second actually changes — ZERO 60fps stutter!)
+  const [activeEventIdx, setActiveEventIdx] = useState(0);
+  const [currentStepIdx, setCurrentStepIdx] = useState(0);
+  const [showNextGhost, setShowNextGhost] = useState(false);
+  const [displaySec, setDisplaySec] = useState(0);
+
+  // Right Control Rail / Audio Mix state
+  const [trackMode, setTrackMode] = useState<TrackMode>("chord");
+  const [activeTabIdx, setActiveTabIdx] = useState(-1);
+  // Audio source mode: "backing" = MP3 only, "guide" = Synth only (MP3 muted), "mix" = MP3 + Synth together
+  const [audioMixMode, setAudioMixMode] = useState<"backing" | "guide" | "mix">("backing");
+  const synthEnabled = audioMixMode !== "backing";
+  const [backingVolume, setBackingVolume] = useState(0.9);
+  const [guitarTone, setGuitarTone] = useState<GuitarTone>("electric");
+  const [guitarEffects, setGuitarEffects] = useState<GuitarEffect[]>([
+    "overdrive",
+    "reverb",
+  ]);
+  const [synthVolume, setSynthVolume] = useState(0.85);
+  const [strumPatternId, setStrumPatternId] = useState<StrumPatternId>(
+    (song.strumPattern as StrumPatternId) || "pop"
+  );
+  const [customSteps, setCustomSteps] = useState<StrumStroke[] | null>(null);
+  const [transpose, setTranspose] = useState(song.transpose);
+
+  // Backing track / stems
+  const [vocalCut, setVocalCut] = useState(0);
+  const [vocalStemMix, setVocalStemMix] = useState(0);
+  const [hasLocalBacking, setHasLocalBacking] = useState(false);
+  const [vocalStemBlob, setVocalStemBlob] = useState<Blob | null>(null);
+  const [waveform, setWaveform] = useState<WaveformData | null>(null);
+
+  // A-B Loop
+  const [loopStartMs, setLoopStartMs] = useState<number | null>(null);
+  const [loopEndMs, setLoopEndMs] = useState<number | null>(null);
+  const [loopSelectMode, setLoopSelectMode] = useState<"idle" | "pick-a" | "pick-b">("idle");
+
+  // Strum visuals
+  const [sweepState, setSweepState] = useState<{
+    dir: "down" | "up" | null;
+    key: number;
+  }>({ dir: null, key: 0 });
+  const [lastPluckedString, setLastPluckedString] = useState<number | null>(null);
+
+  // Direct DOM refs for butter-smooth 60fps scrubber, TAB highway & lyric sweep without React re-renders
+  const currentMsRef = useRef(0);
+  const scrubberRef = useRef<HTMLInputElement | null>(null);
+  const tabTrackRef = useRef<HTMLDivElement | null>(null);
+  const activeSweepSpanRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const activeLineContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const engineRef = useRef<BackingAudioEngine | null>(null);
+  const virtualRafRef = useRef<number | null>(null);
+  const virtualStartRef = useRef(0);
+  const virtualBaseMsRef = useRef(0);
+  const lastGlobalStepRef = useRef(-1);
+  const lastEventIdxRef = useRef(0);
+  const lastTabIdxRef = useRef(-1);
+  const lastSecRef = useRef(0);
+  const lastGhostRef = useRef(false);
+
+  const parsed = useMemo(
+    () => parseChordSheet(song.rawChordText, song.bpm, song.chordEvents),
+    [song.rawChordText, song.bpm, song.chordEvents]
+  );
+
+  const soloTabEvents = useMemo(
+    () => getSoloTrackForSong(song.title, song.bpm),
+    [song.title, song.bpm]
+  );
+
+  const events = parsed.chordEvents;
+  const msPerMeasure = (60000 / Math.max(40, song.bpm)) * 4;
+  const msPerEighth = msPerMeasure / 8;
+
+  const lyricLines = useMemo(() => {
+    const result: Array<{ line: ParsedLine; sectionLabel?: string }> = [];
+    let currentSection: string | undefined;
+    for (const line of parsed.lines) {
+      if (line.isSectionHeader) {
+        currentSection = line.sectionLabel;
+        continue;
+      }
+      result.push({ line, sectionLabel: currentSection });
+    }
+    return result;
+  }, [parsed.lines]);
+
+  const strumPattern = useMemo(
+    () => getStrumPattern(strumPatternId),
+    [strumPatternId]
+  );
+
+  const activeSteps: StrumStroke[] = useMemo(
+    () => customSteps ?? [...strumPattern.steps],
+    [customSteps, strumPattern.steps]
+  );
+
+  const handleCycleBeatStep = (idx: number) => {
+    const order: StrumStroke[] = ["D", "U", "-"];
+    const base = customSteps ? [...customSteps] : [...strumPattern.steps];
+    const curIdx = order.indexOf(base[idx]);
+    base[idx] = order[(curIdx + 1) % order.length];
+    setCustomSteps(base);
+  };
+
+  const lineTimings = useMemo(() => {
+    const map = new Map<number, { startMs: number; endMs: number }>();
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const next = events[i + 1];
+      const existing = map.get(ev.lineIndex);
+      const segEnd = next ? next.timestampMs : ev.timestampMs + msPerMeasure;
+      if (!existing) {
+        map.set(ev.lineIndex, { startMs: ev.timestampMs, endMs: segEnd });
+      } else {
+        existing.endMs = Math.max(existing.endMs, segEnd);
+      }
+    }
+    return map;
+  }, [events, msPerMeasure]);
+
+  // Ref for latest synth settings so the 60fps tick never needs to tear down the engine
+  const synthConfigRef = useRef({
+    enabled: synthEnabled,
+    tone: guitarTone,
+    effects: guitarEffects,
+    volume: synthVolume,
+    transpose,
+    steps: activeSteps,
+    trackMode,
+  });
+  synthConfigRef.current = {
+    enabled: synthEnabled,
+    tone: guitarTone,
+    effects: guitarEffects,
+    volume: synthVolume,
+    transpose,
+    steps: activeSteps,
+    trackMode,
+  };
+
+  // High-frequency 60fps tick handler: mutates DOM directly for sweep & scrubber,
+  // and ONLY calls React setState when a discrete event (chord/beat/second) changes!
+  const handleTickMs = useCallback(
+    (ms: number, triggerAudio: boolean) => {
+      currentMsRef.current = ms;
+
+      // 1. Update scrubber & continuous 60fps Solo TAB highway smoothly via DOM refs
+      if (scrubberRef.current) {
+        scrubberRef.current.value = String(Math.round(ms));
+      }
+      if (tabTrackRef.current) {
+        tabTrackRef.current.style.transform = `translate3d(${(-ms * TAB_PX_PER_MS).toFixed(1)}px, 0, 0)`;
+      }
+
+      // 2. Update displayed second only when integer second changes
+      const sec = Math.floor(ms / 1000);
+      if (sec !== lastSecRef.current) {
+        lastSecRef.current = sec;
+        setDisplaySec(sec);
+      }
+
+      // 3. Find active chord event index
+      let evIdx = 0;
+      for (let i = 0; i < events.length; i++) {
+        if (ms >= events[i].timestampMs) evIdx = i;
+        else break;
+      }
+      if (evIdx !== lastEventIdxRef.current) {
+        lastEventIdxRef.current = evIdx;
+        setActiveEventIdx(evIdx);
+      }
+
+      // 3b. Track active Solo/TAB event index
+      if (soloTabEvents.length > 0) {
+        let tIdx = -1;
+        for (let i = 0; i < soloTabEvents.length; i++) {
+          if (ms >= soloTabEvents[i].timestampMs) tIdx = i;
+          else break;
+        }
+        // Expire solo event if more than 2.5s past its timestamp
+        if (tIdx >= 0 && ms - soloTabEvents[tIdx].timestampMs > 2500) {
+          tIdx = -1;
+        }
+        if (tIdx !== lastTabIdxRef.current) {
+          lastTabIdxRef.current = tIdx;
+          setActiveTabIdx(tIdx);
+          if (
+            triggerAudio &&
+            tIdx >= 0 &&
+            synthConfigRef.current.enabled &&
+            synthConfigRef.current.trackMode !== "chord"
+          ) {
+            const cfg = synthConfigRef.current;
+            for (const n of soloTabEvents[tIdx].notes) {
+              void playGuitarString(n.stringIndex, n.fret, 0, 0.8, {
+                tone: cfg.tone,
+                effects: cfg.effects,
+                volume: cfg.volume,
+              });
+            }
+          }
+        }
+      }
+
+      // 4. Ghost preview boolean (1 measure ahead of next chord)
+      const nextEv = events[evIdx + 1];
+      const ghost =
+        Boolean(nextEv) &&
+        nextEv.timestampMs - ms <= msPerMeasure &&
+        nextEv.timestampMs - ms >= 0;
+      if (ghost !== lastGhostRef.current) {
+        lastGhostRef.current = ghost;
+        setShowNextGhost(ghost);
+      }
+
+      // 5. Update 60fps lyric highlight sweep sequentially across segments (left-to-right, NEVER multiple spans at once!)
+      const curEv = events[evIdx];
+      if (curEv) {
+        const timing = lineTimings.get(curEv.lineIndex);
+        const spans = activeSweepSpanRefs.current.filter(Boolean) as HTMLSpanElement[];
+        if (timing && spans.length > 0) {
+          const linePct =
+            ms >= timing.endMs
+              ? 1
+              : ms <= timing.startMs
+              ? 0
+              : (ms - timing.startMs) / Math.max(1, timing.endMs - timing.startMs);
+
+          // Weight each segment by its text length so sweep speed is uniform across the entire line
+          const weights = spans.map((el) => Math.max(1, (el.textContent ?? "").trim().length));
+          const totalWeight = weights.reduce((a, b) => a + b, 0);
+          let acc = 0;
+
+          for (let i = 0; i < spans.length; i++) {
+            const segStart = acc / totalWeight;
+            acc += weights[i];
+            const segEnd = acc / totalWeight;
+            const segPct =
+              linePct >= segEnd
+                ? 100
+                : linePct <= segStart
+                ? 0
+                : ((linePct - segStart) / Math.max(0.0001, segEnd - segStart)) * 100;
+            spans[i].style.backgroundImage = `linear-gradient(90deg, #fbbf24 0%, #fbbf24 ${segPct.toFixed(1)}%, #f5f5f4 ${segPct.toFixed(1)}%, #f5f5f4 100%)`;
+          }
+        }
+      }
+
+      // 6. Phase-locked 8th-note beat step: ALWAYS anchors Beat 1 (step 0) to curEv.timestampMs
+      // so the strum pattern NEVER drifts out of phase with chord changes!
+      if (curEv) {
+        const elapsedInChord = Math.max(0, ms - curEv.timestampMs);
+        const chordDur = nextEv ? nextEv.timestampMs - curEv.timestampMs : msPerMeasure;
+        const stepMs =
+          chordDur >= 1800 && chordDur <= 3400 ? chordDur / 8 : msPerEighth;
+        const localStep = Math.floor(elapsedInChord / Math.max(80, stepMs));
+        const uniqueStepKey = evIdx * 1000 + localStep;
+        if (uniqueStepKey !== lastGlobalStepRef.current) {
+          lastGlobalStepRef.current = uniqueStepKey;
+          const stepIdx = ((localStep % 8) + 8) % 8;
+          setCurrentStepIdx(stepIdx);
+
+          if (triggerAudio) {
+            const cfg = synthConfigRef.current;
+            const stroke = cfg.steps[stepIdx];
+            if (stroke === "D" || stroke === "U") {
+              const dir = stroke === "D" ? "down" : "up";
+              setSweepState((prev) => ({ dir, key: prev.key + 1 }));
+              const soloActiveNow =
+                cfg.trackMode === "solo" ||
+                (cfg.trackMode === "auto" && lastTabIdxRef.current >= 0);
+              if (cfg.enabled && !soloActiveNow) {
+                const chordName = transposeChord(curEv.chord, cfg.transpose);
+                const def = getChordDefinition(chordName);
+                // Do NOT pass per-string setState callback during playback (avoids 12 React re-renders per strum!)
+                void strumChord(def, dir, undefined, {
+                  tone: cfg.tone,
+                  effects: cfg.effects,
+                  volume: cfg.volume,
+                });
+              }
+            } else {
+              // Rest beat: dim the up/down indicator instead of leaving the previous arrow stuck lit
+              setSweepState((prev) => ({ dir: null, key: prev.key }));
+            }
+          }
+        }
+      }
+    },
+    [events, soloTabEvents, lineTimings, msPerMeasure, msPerEighth]
+  );
+
+  // Keep a ref to latest handleTickMs for BackingAudioEngine callback
+  const tickRef = useRef(handleTickMs);
+  tickRef.current = handleTickMs;
+
+  useEffect(() => {
+    const engine = new BackingAudioEngine({
+      onTimeUpdate: (ms) => tickRef.current(ms, true),
+      onEnded: () => setIsPlaying(false),
+    });
+    engineRef.current = engine;
+
+    let cancelled = false;
+    getLocalMedia(song.id).then(async (asset) => {
+      if (cancelled) return;
+      let backingBlob = asset?.backingTrackBlob ?? null;
+
+      if (!backingBlob && song.title.includes("แพ้ทาง")) {
+        try {
+          const res = await fetch(withBasePath("/dev-audio/pae-tang.mp3"));
+          if (res.ok) {
+            const fetched = await res.blob();
+            await saveBackingTrack(song.id, fetched, "แพ้ทาง - LABANOON.mp3", "audio/mpeg");
+            backingBlob = fetched;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (cancelled) return;
+      if (backingBlob) {
+        setHasLocalBacking(true);
+        setAudioMixMode("backing"); // MP3 is loaded -> play backing by default
+        const dur = await engine.loadBackingBlob(backingBlob);
+        if (!cancelled && dur > 0) setDurationMs(dur);
+        try {
+          const wf = await extractWaveformPeaks(backingBlob, 600);
+          if (!cancelled) {
+            setWaveform(wf);
+            if (dur <= 0) setDurationMs(wf.durationSec * 1000);
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        setAudioMixMode("guide"); // No MP3 -> guide synth only
+        const lastEv = parsed.chordEvents[parsed.chordEvents.length - 1];
+        const fallbackDur = lastEv
+          ? lastEv.timestampMs + (60000 / Math.max(40, song.bpm)) * 6
+          : 60000;
+        setDurationMs(fallbackDur);
+      }
+
+      if (asset?.vocalStemBlob) {
+        setVocalStemBlob(asset.vocalStemBlob);
+        await engine.loadVocalStemBlob(asset.vocalStemBlob);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, [song.id, song.title, song.bpm, parsed.chordEvents]);
+
+  // Preload real Electric & Acoustic SoundFont samples on mount
+  useEffect(() => {
+    void preloadGuitarSamples();
+  }, []);
+
+  useEffect(() => {
+    engineRef.current?.setPlaybackRate(playbackRate);
+  }, [playbackRate]);
+
+  useEffect(() => {
+    engineRef.current?.setVocalRemoval(vocalCut, 280, 4500);
+  }, [vocalCut]);
+
+  // Sync backing MP3 volume with selected audio mix mode ("backing" | "guide" | "mix")
+  useEffect(() => {
+    const vol =
+      audioMixMode === "guide"
+        ? 0
+        : audioMixMode === "mix"
+        ? Math.min(backingVolume, 0.75)
+        : backingVolume;
+    engineRef.current?.setBackingVolume(vol);
+  }, [audioMixMode, backingVolume]);
+
+  useEffect(() => {
+    engineRef.current?.setVocalStemVolume(vocalStemMix);
+  }, [vocalStemMix]);
+
+  useEffect(() => {
+    if (engineRef.current) {
+      engineRef.current.loopStartMs = loopStartMs;
+      engineRef.current.loopEndMs = loopEndMs;
+    }
+  }, [loopStartMs, loopEndMs]);
+
+  const stopVirtualClock = useCallback(() => {
+    if (virtualRafRef.current !== null) {
+      cancelAnimationFrame(virtualRafRef.current);
+      virtualRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopVirtualClock(), [stopVirtualClock]);
+
+  const handleSeekMs = useCallback(
+    (ms: number) => {
+      const clamped = Math.max(0, Math.min(durationMs || ms, ms));
+      virtualBaseMsRef.current = clamped;
+      virtualStartRef.current = performance.now();
+      lastGlobalStepRef.current = -1;
+      if (hasLocalBacking && engineRef.current) {
+        engineRef.current.seekMs(clamped);
+      }
+      tickRef.current(clamped, false);
+    },
+    [hasLocalBacking, durationMs]
+  );
+
+  const startPlayback = useCallback(async () => {
+    await unlockAudioContext();
+    lastGlobalStepRef.current = -1;
+    if (hasLocalBacking && engineRef.current) {
+      await engineRef.current.play();
+      setIsPlaying(true);
+      return;
+    }
+
+    virtualStartRef.current = performance.now();
+    virtualBaseMsRef.current = currentMsRef.current;
+    setIsPlaying(true);
+    const tick = () => {
+      const elapsed = (performance.now() - virtualStartRef.current) * playbackRate;
+      let nextMs = virtualBaseMsRef.current + elapsed;
+      if (
+        loopStartMs !== null &&
+        loopEndMs !== null &&
+        loopEndMs > loopStartMs + 200 &&
+        nextMs >= loopEndMs
+      ) {
+        virtualBaseMsRef.current = loopStartMs;
+        virtualStartRef.current = performance.now();
+        nextMs = loopStartMs;
+      } else if (durationMs > 0 && nextMs >= durationMs) {
+        tickRef.current(durationMs, false);
+        setIsPlaying(false);
+        return;
+      }
+      tickRef.current(nextMs, true);
+      virtualRafRef.current = requestAnimationFrame(tick);
+    };
+    virtualRafRef.current = requestAnimationFrame(tick);
+  }, [hasLocalBacking, playbackRate, loopStartMs, loopEndMs, durationMs]);
+
+  const pausePlayback = useCallback(() => {
+    if (hasLocalBacking && engineRef.current) {
+      engineRef.current.pause();
+    }
+    stopVirtualClock();
+    virtualBaseMsRef.current = currentMsRef.current;
+    setIsPlaying(false);
+  }, [hasLocalBacking, stopVirtualClock]);
+
+  const togglePlay = () => {
+    if (isPlaying) pausePlayback();
+    else void startPlayback();
+  };
+
+  const togglePlayRef = useRef(togglePlay);
+  togglePlayRef.current = togglePlay;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlayRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Current / Prev / Next chord definitions (memoized — only recompute on chord change!)
+  const prevEvent = activeEventIdx > 0 ? events[activeEventIdx - 1] : null;
+  const activeEvent = events[activeEventIdx] ?? null;
+  const nextEvent = events[activeEventIdx + 1] ?? null;
+
+  const prevChordName = prevEvent ? transposeChord(prevEvent.chord, transpose) : null;
+  const currentChordName = activeEvent
+    ? transposeChord(activeEvent.chord, transpose)
+    : transposeChord(parsed.uniqueChords[0] ?? "C", transpose);
+  const nextChordName = nextEvent ? transposeChord(nextEvent.chord, transpose) : null;
+
+  const prevChordDef = useMemo(
+    () => (prevChordName ? getChordDefinition(prevChordName) : null),
+    [prevChordName]
+  );
+  const currentChordDef = useMemo(
+    () => getChordDefinition(currentChordName),
+    [currentChordName]
+  );
+  const nextChordDef = useMemo(
+    () => (nextChordName ? getChordDefinition(nextChordName) : null),
+    [nextChordName]
+  );
+  const anchorWithNext = useMemo(
+    () => findAnchorFingers(currentChordDef, nextChordDef),
+    [currentChordDef, nextChordDef]
+  );
+
+  const synthSettingsObj = useMemo(
+    () => ({
+      tone: guitarTone,
+      effects: guitarEffects,
+      volume: synthVolume,
+    }),
+    [guitarTone, guitarEffects, synthVolume]
+  );
+
+  const activeLyricPos = useMemo(() => {
+    const targetLineIndex = activeEvent?.lineIndex ?? 0;
+    const idx = lyricLines.findIndex((item) => item.line.lineIndex === targetLineIndex);
+    return idx >= 0 ? idx : 0;
+  }, [activeEvent?.lineIndex, lyricLines]);
+
+  // Smoothly center the active line inside the multi-line lyric viewport whenever activeLyricPos changes
+  useEffect(() => {
+    activeSweepSpanRefs.current = [];
+    activeLineContainerRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "center",
+    });
+  }, [activeLyricPos]);
+
+  const handleChordPillClick = (timestampMs: number) => {
+    if (loopSelectMode === "pick-a") {
+      setLoopStartMs(timestampMs);
+      setLoopSelectMode("pick-b");
+      return;
+    }
+    if (loopSelectMode === "pick-b") {
+      if (loopStartMs !== null && timestampMs > loopStartMs) {
+        setLoopEndMs(timestampMs);
+      } else if (loopStartMs !== null) {
+        setLoopEndMs(loopStartMs);
+        setLoopStartMs(timestampMs);
+      }
+      setLoopSelectMode("idle");
+      return;
+    }
+    handleSeekMs(timestampMs);
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#0b0c0e] text-[#f5f5f4]">
+      {/* Studio Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#101216]/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
+          {/* Left: Back + Song Identity */}
+          <div className="flex items-center gap-3 min-w-0">
+            <Link
+              href="/manage"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white transition-colors"
+              title="กลับไปหน้าจัดการเพลง"
+              aria-label="กลับไปหน้าจัดการเพลง"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </Link>
+            <div className="min-w-0">
+              <div className="flex items-baseline gap-2.5">
+                <h1 className="truncate text-base font-semibold tracking-tight text-stone-100">
+                  {song.title}
+                </h1>
+                <span className="hidden sm:inline font-mono text-xs text-zinc-400 tabular-nums">
+                  {song.bpm} BPM
+                </span>
+              </div>
+              {song.artist && (
+                <p className="truncate text-xs text-zinc-400 leading-tight">
+                  {song.artist}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Center: Play Button + 1-Tap Track Mode Switch */}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={togglePlay}
+              className="cursor-pointer inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+              title="เล่น / หยุด (Spacebar)"
+            >
+              {isPlaying ? (
+                <Pause className="h-3.5 w-3.5 fill-current" />
+              ) : (
+                <Play className="h-3.5 w-3.5 fill-current" />
+              )}
+              {isPlaying ? "หยุด" : "เล่นเพลง"}
+            </button>
+
+            <div className="flex items-center rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-1 text-xs">
+              {(
+                [
+                  { id: "chord", label: "คอร์ด" },
+                  { id: "solo", label: "โซโล่ / TAB" },
+                  { id: "auto", label: "อัตโนมัติ" },
+                ] as Array<{ id: TrackMode; label: string }>
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setTrackMode(m.id)}
+                  className={`cursor-pointer rounded-md px-3 py-1.5 font-medium transition-colors ${
+                    trackMode === m.id
+                      ? "bg-amber-500 text-zinc-950 font-semibold"
+                      : "text-zinc-400 hover:text-stone-200"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Right: Audio Mix Mode + Studio Tools */}
+          <div className="flex items-center gap-1.5">
+            <div
+              className="flex items-center rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-0.5 text-xs"
+              title="เลือกแหล่งเสียง: เพลง MP3 / ไกด์เพียว / Mix ทั้งคู่"
+            >
+              {(
+                [
+                  { id: "backing", label: "เพลง" },
+                  { id: "guide", label: "ไกด์เพียว" },
+                  { id: "mix", label: "Mix" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setAudioMixMode(m.id)}
+                  className={`cursor-pointer rounded-md px-2.5 py-1.5 font-medium transition-colors ${
+                    audioMixMode === m.id
+                      ? m.id === "backing"
+                        ? "bg-[#232730] text-stone-100 font-semibold"
+                        : "bg-emerald-500 text-zinc-950 font-semibold"
+                      : "text-zinc-400 hover:text-stone-200"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setDrawer((d) => (d === "synth" ? "none" : "synth"))}
+              className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                drawer === "synth"
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                  : "border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white"
+              }`}
+              title="ตั้งค่าเสียงกีตาร์และเอฟเฟกต์แอมป์"
+            >
+              {synthEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">แอมป์</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawer((d) => (d === "tuner" ? "none" : "tuner"))}
+              className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                drawer === "tuner"
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white"
+              }`}
+            >
+              <Radio className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">ตั้งสาย</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawer((d) => (d === "chords" ? "none" : "chords"))}
+              className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                drawer === "chords"
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                  : "border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white"
+              }`}
+            >
+              <Guitar className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">คอร์ด ({parsed.uniqueChords.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawer((d) => (d === "rec" ? "none" : "rec"))}
+              className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                drawer === "rec"
+                  ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
+                  : "border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white"
+              }`}
+            >
+              <Mic2 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">อัดเสียง</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-4 space-y-4">
+        {/* Expandable Studio Drawers */}
+        {drawer === "synth" && (
+          <section className="studio-surface rounded-xl p-4 space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 items-end">
+              <div className="space-y-2">
+                <span className="text-xs font-medium text-zinc-300">รูปแบบกีตาร์</span>
+                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#0e1013] p-1 text-xs border border-white/[0.06]">
+                  {(
+                    [
+                      { id: "electric", label: "ไฟฟ้า" },
+                      { id: "acoustic", label: "โปร่ง" },
+                      { id: "nylon", label: "คลาสสิก" },
+                    ] as Array<{ id: GuitarTone; label: string }>
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setGuitarTone(t.id)}
+                      className={`cursor-pointer rounded-md py-1.5 font-medium transition-colors ${
+                        guitarTone === t.id
+                          ? "bg-[#232730] text-amber-400"
+                          : "text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2 sm:col-span-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-zinc-300">
+                    เอฟเฟกต์แอมป์ (กดเปิดผสมกันได้)
+                  </span>
+                  {guitarEffects.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGuitarEffects([]);
+                        void strumChord(currentChordDef, "down", undefined, {
+                          tone: guitarTone,
+                          effects: [],
+                          volume: synthVolume,
+                        });
+                      }}
+                      className="cursor-pointer text-[11px] text-zinc-400 hover:text-stone-200"
+                    >
+                      ล้างเป็น Clean
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-xs">
+                  {(
+                    [
+                      { id: "overdrive", label: "Overdrive", dot: "bg-amber-400" },
+                      { id: "warm", label: "Warm", dot: "bg-orange-400" },
+                      { id: "chorus", label: "Chorus", dot: "bg-sky-400" },
+                      { id: "delay", label: "Delay", dot: "bg-emerald-400" },
+                      { id: "echo", label: "Echo", dot: "bg-violet-400" },
+                      { id: "reverb", label: "Reverb", dot: "bg-cyan-400" },
+                    ] as Array<{ id: GuitarEffect; label: string; dot: string }>
+                  ).map((ef) => {
+                    const active = guitarEffects.includes(ef.id);
+                    return (
+                      <button
+                        key={ef.id}
+                        type="button"
+                        onClick={() => {
+                          const next = active
+                            ? guitarEffects.filter((x) => x !== ef.id)
+                            : [...guitarEffects, ef.id];
+                          setGuitarEffects(next);
+                          void strumChord(currentChordDef, "down", undefined, {
+                            tone: guitarTone,
+                            effects: next,
+                            volume: synthVolume,
+                          });
+                        }}
+                        className={`cursor-pointer flex items-center justify-center gap-1.5 rounded-lg border py-2 px-2 font-medium transition-colors ${
+                          active
+                            ? "border-amber-500/60 bg-[#232730] text-stone-100 font-semibold"
+                            : "border-white/[0.07] bg-[#0e1013] text-zinc-400 hover:text-stone-200 hover:border-white/15"
+                        }`}
+                      >
+                        <span
+                          className={`h-2 w-2 rounded-full transition-opacity ${
+                            active ? ef.dot : "bg-zinc-600 opacity-50"
+                          }`}
+                        />
+                        {ef.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block space-y-1.5">
+                  <div className="flex justify-between text-xs text-zinc-300">
+                    <span>เสียงไกด์</span>
+                    <span className="font-mono tabular-nums text-amber-400">
+                      {Math.round(synthVolume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.3}
+                    step={0.05}
+                    value={synthVolume}
+                    onChange={(e) => setSynthVolume(parseFloat(e.target.value))}
+                    className="studio-range w-full"
+                  />
+                </label>
+
+                {hasLocalBacking && (
+                  <label className="block space-y-1.5">
+                    <div className="flex justify-between text-xs text-zinc-300">
+                      <span>เสียงเพลง MP3</span>
+                      <span className="font-mono tabular-nums text-stone-300">
+                        {Math.round(backingVolume * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1.2}
+                      step={0.05}
+                      value={backingVolume}
+                      onChange={(e) => setBackingVolume(parseFloat(e.target.value))}
+                      className="studio-range w-full"
+                    />
+                  </label>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {drawer === "tuner" && <GuitarTunerPanel />}
+        {drawer === "chords" && (
+          <BlueprintChordGuide
+            uniqueChords={parsed.uniqueChords}
+            transpose={transpose}
+          />
+        )}
+        {drawer === "rec" && (
+          <LiveInputMixerPanel
+            songId={song.id}
+            backingWaveform={waveform}
+            hasVocalStem={Boolean(vocalStemBlob)}
+            vocalStemBlob={vocalStemBlob}
+            getBackingOutputNode={async () =>
+              hasLocalBacking && engineRef.current
+                ? engineRef.current.getOutputNode()
+                : null
+            }
+            onStartRecordingPlayback={async () => {
+              if (!isPlaying) await startPlayback();
+            }}
+            onStopRecordingPlayback={() => {
+              if (isPlaying) pausePlayback();
+            }}
+          />
+        )}
+
+        {/* PRIMARY STAGE: Full-Width Horizontal Rosewood Fretboard + 8-Beat Strum Strip */}
+        <section className="studio-surface rounded-2xl p-4 sm:p-5 space-y-4">
+          <HorizontalGuitarStage
+            mode={
+              trackMode === "solo" ||
+              (trackMode === "auto" && activeTabIdx >= 0)
+                ? "solo"
+                : "chord"
+            }
+            prevChord={prevChordDef}
+            currentChord={currentChordDef}
+            nextChord={nextChordDef}
+            anchorFingers={anchorWithNext}
+            showNextGhost={showNextGhost}
+            strumSweepDirection={sweepState.dir}
+            strumSweepKey={sweepState.key}
+            lastPluckedString={lastPluckedString}
+            synthSettings={synthSettingsObj}
+            activeTabEvent={
+              activeTabIdx >= 0 ? soloTabEvents[activeTabIdx] : null
+            }
+            upcomingTabEvents={
+              activeTabIdx >= 0
+                ? soloTabEvents.slice(activeTabIdx, activeTabIdx + 4)
+                : soloTabEvents.filter((ev) => ev.timestampMs >= currentMsRef.current).slice(0, 4)
+            }
+            allTabEvents={soloTabEvents}
+            tabTrackRef={tabTrackRef}
+            onSeekTabMs={handleSeekMs}
+          />
+
+          {/* Integrated 8-Beat Strum Strip (Chord mode only) */}
+          {!(
+            trackMode === "solo" ||
+            (trackMode === "auto" && activeTabIdx >= 0)
+          ) && (
+            <div className="pt-1 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="text-zinc-400">จังหวะดีด</span>
+                  <select
+                    value={strumPatternId}
+                    onChange={(e) => {
+                      setStrumPatternId(e.target.value as StrumPatternId);
+                      setCustomSteps(null);
+                    }}
+                    aria-label="เลือกจังหวะดีด"
+                    className="cursor-pointer rounded-md border border-white/10 bg-[#0e1013] px-2.5 py-1 text-xs font-medium text-stone-200 focus:border-amber-500 focus:outline-none"
+                  >
+                    {Object.values(STRUM_PATTERNS).map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                  {customSteps && (
+                    <button
+                      type="button"
+                      onClick={() => setCustomSteps(null)}
+                      className="cursor-pointer text-[11px] text-amber-400 hover:underline"
+                    >
+                      รีเซ็ต
+                    </button>
+                  )}
+                </div>
+                <span className="font-mono text-zinc-400">
+                  {isPlaying
+                    ? activeSteps[currentStepIdx] === "D"
+                      ? "↓ ดีดลง"
+                      : activeSteps[currentStepIdx] === "U"
+                      ? "↑ ดีดขึ้น"
+                      : "• พัก"
+                    : "คลิกแต่ละช่องเพื่อปรับ ↓ / ↑ / พัก เองได้"}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-8 gap-1.5">
+                {activeSteps.map((stroke, idx) => {
+                  const active = isPlaying && idx === currentStepIdx;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => handleCycleBeatStep(idx)}
+                      title="คลิกเพื่อเปลี่ยนจังหวะ (↓ → ↑ → พัก)"
+                      className={`cursor-pointer flex flex-col items-center rounded-lg py-1.5 font-mono transition-colors duration-75 ${
+                        active
+                          ? "bg-emerald-500 text-zinc-950 font-bold"
+                          : stroke === "-"
+                          ? "bg-[#0e1013] text-zinc-600 border border-white/[0.04] hover:border-white/20"
+                          : "bg-[#1b1e24] text-stone-200 border border-white/[0.06] hover:border-amber-500/40"
+                      }`}
+                    >
+                      <span className="text-base leading-none font-bold">
+                        {strokeSymbol(stroke)}
+                      </span>
+                      <span className="text-[10px] mt-0.5 opacity-70 tabular-nums">
+                        {idx % 2 === 0 ? idx / 2 + 1 : "&"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* SECONDARY STAGE: Transport Bar + Multi-Line Smooth Fading Karaoke Lyrics */}
+        <section className="studio-surface rounded-2xl overflow-hidden">
+          {/* Integrated Studio Transport Bar */}
+          <div className="border-b border-white/[0.08] bg-[#101216] px-4 py-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  className="cursor-pointer inline-flex h-10 items-center gap-2 rounded-lg bg-amber-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+                >
+                  {isPlaying ? (
+                    <Pause className="h-4 w-4 fill-current" />
+                  ) : (
+                    <Play className="h-4 w-4 fill-current" />
+                  )}
+                  {isPlaying ? "หยุด" : "เล่นเพลง"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSeekMs(loopStartMs ?? 0)}
+                  className="cursor-pointer inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white transition-colors"
+                  title="เริ่มใหม่"
+                  aria-label="เริ่มใหม่"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (loopStartMs !== null || loopEndMs !== null) {
+                      setLoopStartMs(null);
+                      setLoopEndMs(null);
+                      setLoopSelectMode("idle");
+                    } else {
+                      setLoopSelectMode("pick-a");
+                    }
+                  }}
+                  className={`cursor-pointer inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                    loopSelectMode !== "idle" || loopEndMs !== null
+                      ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                      : "border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white"
+                  }`}
+                >
+                  <Repeat className="h-3.5 w-3.5" />
+                  {loopSelectMode === "pick-a"
+                    ? "เลือก A"
+                    : loopSelectMode === "pick-b"
+                    ? "เลือก B"
+                    : loopEndMs !== null
+                    ? "Loop A–B"
+                    : "A–B"}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <div className="hidden md:flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-0.5 font-mono">
+                  <button
+                    type="button"
+                    onClick={() => setTranspose((t) => Math.max(-11, t - 1))}
+                    className="cursor-pointer rounded px-2 py-1 text-zinc-400 hover:text-white"
+                    title="ลดคีย์"
+                  >
+                    −
+                  </button>
+                  <span className="px-1.5 text-amber-400 font-semibold tabular-nums">
+                    {transpose === 0 ? "Key 0" : transpose > 0 ? `+${transpose}` : transpose}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTranspose((t) => Math.min(11, t + 1))}
+                    className="cursor-pointer rounded px-2 py-1 text-zinc-400 hover:text-white"
+                    title="เพิ่มคีย์"
+                  >
+                    +
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTranspose((t) => (t === -2 ? 0 : -2))}
+                    className={`cursor-pointer ml-1 rounded-md px-2 py-1 font-sans text-[11px] font-medium transition-colors ${
+                      transpose === -2
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "text-zinc-400 hover:text-stone-200"
+                    }`}
+                    title="โหมดคอร์ดง่ายไม่ทาบ (Key G / หนีบ Capo ช่อง 2 เล่นกับ MP3 เดิมได้)"
+                  >
+                    คอร์ดง่าย (Capo 2)
+                  </button>
+                </div>
+
+                <div className="flex rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-0.5 font-mono">
+                  {[0.5, 0.75, 0.85, 1.0].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setPlaybackRate(r)}
+                      className={`cursor-pointer rounded-md px-2.5 py-1 transition-colors ${
+                        playbackRate === r
+                          ? "bg-[#232730] text-amber-400 font-semibold"
+                          : "text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      {r}x
+                    </button>
+                  ))}
+                </div>
+
+                {hasLocalBacking && (
+                  <div className="hidden sm:flex items-center gap-2 pl-3 border-l border-white/10">
+                    <Sliders className="h-3.5 w-3.5 text-zinc-400" />
+                    <span className="text-zinc-400">ตัดเสียงร้อง</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={vocalCut}
+                      onChange={(e) => setVocalCut(parseFloat(e.target.value))}
+                      aria-label="ระดับการตัดเสียงร้อง"
+                      className="studio-range w-20"
+                    />
+                    <span className="font-mono text-stone-300 tabular-nums w-8">
+                      {Math.round(vocalCut * 100)}%
+                    </span>
+                    {vocalStemBlob && (
+                      <>
+                        <span className="text-zinc-400 ml-1">เสียงร้อง</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={vocalStemMix}
+                          onChange={(e) => setVocalStemMix(parseFloat(e.target.value))}
+                          aria-label="ระดับเสียงร้อง"
+                          className="studio-range w-16"
+                        />
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 60fps DOM-driven Scrubber */}
+            <div className="flex items-center gap-3">
+              <span className="font-mono text-xs text-stone-300 tabular-nums w-11">
+                {formatTime(displaySec * 1000)}
+              </span>
+              <input
+                ref={scrubberRef}
+                type="range"
+                min={0}
+                max={Math.max(1000, Math.round(durationMs))}
+                step={100}
+                defaultValue={0}
+                onChange={(e) => handleSeekMs(parseInt(e.target.value, 10))}
+                aria-label="ตำแหน่งเวลาเพลง"
+                className="studio-range flex-1"
+              />
+              <span className="font-mono text-xs text-zinc-500 tabular-nums w-11 text-right">
+                {formatTime(durationMs)}
+              </span>
+            </div>
+          </div>
+
+          <div
+            className="relative h-[340px] sm:h-[380px] overflow-y-auto px-4 sm:px-10 py-24 scroll-smooth"
+            style={{
+              maskImage:
+                "linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)",
+              WebkitMaskImage:
+                "linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)",
+            }}
+          >
+            <div className="mx-auto max-w-4xl space-y-7">
+              {lyricLines.map(({ line }, idx) => {
+                const dist = idx - activeLyricPos;
+                const isActive = dist === 0;
+                const absDist = Math.abs(dist);
+                const isChordOnlyLine = line.segments.every(
+                  (s) => !s.lyric || s.lyric.trim() === ""
+                );
+
+                const opacityClass = isActive
+                  ? "opacity-100"
+                  : absDist === 1
+                  ? dist > 0
+                    ? "opacity-65"
+                    : "opacity-35"
+                  : absDist === 2
+                  ? dist > 0
+                    ? "opacity-30"
+                    : "opacity-20"
+                  : "opacity-10";
+
+                const firstEvId = line.segments.find((s) => s.eventId)?.eventId;
+                const firstEv = firstEvId
+                  ? events.find((e) => e.id === firstEvId)
+                  : undefined;
+
+                return (
+                  <div
+                    key={line.lineIndex}
+                    ref={isActive ? activeLineContainerRef : undefined}
+                    onClick={() => firstEv && handleSeekMs(firstEv.timestampMs)}
+                    className={`cursor-pointer rounded-2xl px-4 py-2 text-center transition-all duration-300 ${opacityClass} ${
+                      isActive ? "scale-[1.02]" : "hover:opacity-80"
+                    }`}
+                  >
+                    <div
+                      className={`flex flex-wrap items-end justify-center leading-snug ${
+                        isChordOnlyLine ? "gap-3" : "gap-x-1.5 gap-y-2.5"
+                      }`}
+                    >
+                      {line.segments.map((seg, segPos) => {
+                        const ev = seg.eventId
+                          ? events.find((e) => e.id === seg.eventId)
+                          : undefined;
+                        const isCurrentPill = ev?.id === activeEvent?.id;
+                        const displayChord = seg.chord
+                          ? transposeChord(seg.chord, transpose)
+                          : null;
+
+                        if (isChordOnlyLine) {
+                          if (!displayChord || !ev) return null;
+                          return (
+                            <button
+                              key={`${line.lineIndex}-${seg.segmentIndex}`}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleChordPillClick(ev.timestampMs);
+                              }}
+                              className={`cursor-pointer rounded-lg font-mono font-bold transition-colors ${
+                                isCurrentPill
+                                  ? "bg-amber-400 text-zinc-950 text-2xl sm:text-3xl px-4 py-1.5"
+                                  : isActive
+                                  ? "bg-[#1b1e24] text-amber-300 text-xl sm:text-2xl px-3.5 py-1 border border-white/10"
+                                  : "text-zinc-400 text-base sm:text-lg px-2 py-0.5"
+                              }`}
+                            >
+                              {displayChord}
+                            </button>
+                          );
+                        }
+
+                        return (
+                          <span
+                            key={`${line.lineIndex}-${seg.segmentIndex}`}
+                            className="inline-flex flex-col items-start"
+                          >
+                            {displayChord && ev && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleChordPillClick(ev.timestampMs);
+                                }}
+                                className={`cursor-pointer mb-1.5 rounded-md font-mono font-bold transition-colors ${
+                                  isCurrentPill
+                                    ? "bg-amber-400 text-zinc-950 text-base sm:text-lg px-2.5 py-0.5"
+                                    : isActive
+                                    ? "bg-[#232730] text-amber-300 text-sm px-2 py-0.5"
+                                    : "text-zinc-400 text-xs sm:text-sm px-1"
+                                }`}
+                              >
+                                {displayChord}
+                              </button>
+                            )}
+                            <span
+                              ref={
+                                isActive
+                                  ? (el) => {
+                                      activeSweepSpanRefs.current[segPos] = el;
+                                    }
+                                  : undefined
+                              }
+                              className={`whitespace-pre ${
+                                isActive
+                                  ? "lyric-sweep text-3xl sm:text-4xl font-bold tracking-tight"
+                                  : absDist === 1
+                                  ? "text-xl sm:text-2xl font-medium text-stone-200"
+                                  : "text-lg sm:text-xl text-zinc-400"
+                              }`}
+                              style={
+                                isActive
+                                  ? {
+                                      backgroundImage:
+                                        "linear-gradient(90deg, #fbbf24 0%, #fbbf24 0%, #f5f5f4 0%, #f5f5f4 100%)",
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {seg.lyric || " "}
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}

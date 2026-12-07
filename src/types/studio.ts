@@ -1,0 +1,91 @@
+export type MediaType = "local-audio" | "local-video" | "youtube" | "none";
+
+export type StrumPatternId = "pop" | "ballad" | "folk" | "rock" | "fingerpick";
+
+export interface ChordEvent {
+  id: string;
+  chord: string;
+  timestampMs: number;
+  lineIndex: number;
+  segmentIndex: number;
+}
+
+export interface TabNote {
+  /** 0 = 6th string (low E) .. 5 = 1st string (high e) */
+  stringIndex: number;
+  fret: number;
+  technique?: "h" | "p" | "/" | "\\" | "b" | "x";
+}
+
+export interface TabEvent {
+  id: string;
+  timestampMs: number;
+  section: string;
+  notes: TabNote[];
+}
+
+export type TrackMode = "chord" | "solo" | "auto";
+
+export interface Song {
+  id: string;
+  title: string;
+  artist: string | null;
+  bpm: number;
+  transpose: number;
+  strumPattern: StrumPatternId | string;
+  rawChordText: string;
+  uniqueChords: string[];
+  chordEvents: ChordEvent[];
+  mediaType: MediaType;
+  youtubeUrl: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SongInput {
+  title: string;
+  artist?: string | null;
+  bpm?: number;
+  transpose?: number;
+  strumPattern?: StrumPatternId | string;
+  rawChordText: string;
+  uniqueChords?: string[];
+  chordEvents?: ChordEvent[];
+  mediaType?: MediaType;
+  youtubeUrl?: string | null;
+}
+
+export interface ParsedSegment {
+  chord: string | null;
+  lyric: string;
+  segmentIndex: number;
+  eventId?: string;
+}
+
+export interface ParsedLine {
+  lineIndex: number;
+  segments: ParsedSegment[];
+  isSectionHeader?: boolean;
+  sectionLabel?: string;
+}
+
+export interface LocalMediaAsset {
+  songId: string;
+  backingTrackBlob?: Blob;
+  backingTrackName?: string;
+  backingTrackMime?: string;
+  vocalStemBlob?: Blob;
+  vocalStemName?: string;
+  updatedAt: number;
+}
+
+export interface RecordingTake {
+  id: string;
+  songId: string;
+  createdAt: number;
+  durationMs: number;
+  latencyOffsetMs: number;
+  masterMixBlob: Blob;
+  dryInputBlob: Blob;
+  label?: string;
+}
