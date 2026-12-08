@@ -1,0 +1,15 @@
+// Paste this block INSIDE your existing `match /b/{bucket}/o { ... }` in Firebase Storage Rules
+// Do NOT overwrite HealthTracker's existing rules!
+
+match /guitar-practice/{uid}/{songId}/{fileName} {
+  allow read: if request.auth != null && request.auth.uid == uid;
+  allow write: if request.auth != null
+    && request.auth.uid == uid
+    && fileName in ['backing', 'vocal']
+    && request.resource.size <= 50 * 1024 * 1024
+    && (
+      request.resource.contentType.matches('audio/.*')
+      || request.resource.contentType.matches('video/.*')
+    );
+  allow delete: if request.auth != null && request.auth.uid == uid;
+}

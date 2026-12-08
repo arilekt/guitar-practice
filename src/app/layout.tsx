@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { withBasePath } from "@/lib/asset-path";
+import { AuthProvider } from "@/lib/auth-context";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -41,7 +42,7 @@ export default function RootLayout({
         />
       </head>
       <body className="min-h-screen bg-[#0b0c0e] text-[#f5f5f4] antialiased selection:bg-amber-500/30 selection:text-amber-200">
-        {children}
+        <AuthProvider>{children}</AuthProvider>
       </body>
     </html>
   );

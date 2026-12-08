@@ -1,0 +1,184 @@
+// ===============================================================
+// Guitar Practice Studio — Firestore Security Rules Snippet
+// ===============================================================
+//
+// HOW TO INTEGRATE (Shared Firebase Project with HealthTracker):
+// Paste the `match /guitar_songs/{songId} { ... }` block below directly
+// inside your existing `match /databases/{database}/documents { ... }`
+// block in your project's root `firestore.rules`.
+//
+// All helper functions are scoped inside `match /guitar_songs/{songId}`
+// so they will NOT collide with any existing HealthTracker helper functions.
+// Ensure your root `firestore.rules` keeps a default-deny fallback:
+//   match /{document=**} { allow read, write: if false; }
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: guitar_songs
+// Document ID: {songId} (UUID string matching `id`, 1..128 chars)
+// Access: Strictly private per-user (authenticated owner only)
+// Queries:
+//   - where("ownerId", "==", request.auth.uid)
+//   - getDoc(doc(db, "guitar_songs", songId))
+// Fields (19 total — strict schema, all keys required; nullable fields use null):
+//   - id: string (required, immutable, must equal {songId}, 1..128 chars)
+//   - ownerId: string (required, immutable, must equal request.auth.uid)
+//   - title: string (required, 1..200 chars)
+//   - artist: string | null (required key, max 200 chars when string)
+//   - bpm: number (required, 40..240)
+//   - transpose: int (required, -12..12)
+//   - strumPattern: string (required, max 40 chars)
+//   - rawChordText: string (required, max 50000 chars)
+//   - uniqueChords: list (required, max 100 items)
+//   - chordEvents: list (required, max 2000 items)
+//   - mediaType: string (required, enum: 'local-audio' | 'local-video' | 'youtube' | 'none')
+//   - youtubeUrl: string | null (required key, max 500 chars, http(s):// when string)
+//   - backingStoragePath: string | null (required key, max 500 chars, scoped to 'guitar-practice/{uid}/' when string)
+//   - backingFileName: string | null (required key, max 255 chars when string)
+//   - backingMime: string | null (required key, max 100 chars when string)
+//   - vocalStoragePath: string | null (required key, max 500 chars, scoped to 'guitar-practice/{uid}/' when string)
+//   - vocalFileName: string | null (required key, max 255 chars when string)
+//   - createdAt: string (required, immutable, ISO 8601 format, max 64 chars)
+//   - updatedAt: string (required, ISO 8601 format, max 64 chars)
+//
+// ===============================================================
+
+    match /guitar_songs/{songId} {
+      // ---------------------------------------------------------
+      // Scoped Helper Functions (collision-free with HealthTracker)
+      // ---------------------------------------------------------
+
+      function isAuthenticated() {
+        return request.auth != null;
+      }
+
+      function isDocOwner() {
+        return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      }
+
+      function uidUnchanged() {
+        return request.resource.data.ownerId == request.auth.uid;
+      }
+
+      function uidNotModified() {
+        return request.resource.data.ownerId == resource.data.ownerId;
+      }
+
+      function isNullableString(val, maxLen) {
+        return val == null || (val is string && val.size() <= maxLen);
+      }
+
+      function isNullableHttpUrl(val, maxLen) {
+        return val == null || (
+          val is string &&
+          val.size() <= maxLen &&
+          (val.matches('^https://.*') || val.matches('^http://.*'))
+        );
+      }
+
+      function isNullableScopedStoragePath(val) {
+        return val == null || (
+          val is string &&
+          val.size() <= 500 &&
+          val.matches('^guitar-practice/' + request.auth.uid + '/.+') &&
+          !val.matches('.*\\.\\..*')
+        );
+      }
+
+      function isValidIsoDateString(val) {
+        return val is string &&
+          val.size() <= 64 &&
+          val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$');
+      }
+
+      function allowedSongFields() {
+        return [
+          'id',
+          'ownerId',
+          'title',
+          'artist',
+          'bpm',
+          'transpose',
+          'strumPattern',
+          'rawChordText',
+          'uniqueChords',
+          'chordEvents',
+          'mediaType',
+          'youtubeUrl',
+          'backingStoragePath',
+          'backingFileName',
+          'backingMime',
+          'vocalStoragePath',
+          'vocalFileName',
+          'createdAt',
+          'updatedAt'
+        ];
+      }
+
+      function areImmutableSongFieldsUnchanged() {
+        return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'id',
+            'ownerId',
+            'createdAt'
+          ]) &&
+          request.resource.data.id == resource.data.id &&
+          uidNotModified() &&
+          request.resource.data.createdAt == resource.data.createdAt;
+      }
+
+      // ---------------------------------------------------------
+      // Domain Validator (MUST be called on BOTH create and update)
+      // ---------------------------------------------------------
+
+      function isValidGuitarSong(data) {
+        return data.keys().hasOnly(allowedSongFields()) &&
+          data.keys().hasAll(allowedSongFields()) &&
+          data.id is string &&
+          data.id == songId &&
+          data.id.size() >= 1 &&
+          data.id.size() <= 128 &&
+          data.ownerId is string &&
+          uidUnchanged() &&
+          data.title is string &&
+          data.title.size() >= 1 &&
+          data.title.size() <= 200 &&
+          isNullableString(data.artist, 200) &&
+          data.bpm is number &&
+          data.bpm >= 40 &&
+          data.bpm <= 240 &&
+          data.transpose is int &&
+          data.transpose >= -12 &&
+          data.transpose <= 12 &&
+          data.strumPattern is string &&
+          data.strumPattern.size() <= 40 &&
+          data.rawChordText is string &&
+          data.rawChordText.size() <= 50000 &&
+          data.uniqueChords is list &&
+          data.uniqueChords.size() <= 100 &&
+          data.chordEvents is list &&
+          data.chordEvents.size() <= 2000 &&
+          data.mediaType is string &&
+          data.mediaType in ['local-audio', 'local-video', 'youtube', 'none'] &&
+          isNullableHttpUrl(data.youtubeUrl, 500) &&
+          isNullableScopedStoragePath(data.backingStoragePath) &&
+          isNullableString(data.backingFileName, 255) &&
+          isNullableString(data.backingMime, 100) &&
+          isNullableScopedStoragePath(data.vocalStoragePath) &&
+          isNullableString(data.vocalFileName, 255) &&
+          isValidIsoDateString(data.createdAt) &&
+          isValidIsoDateString(data.updatedAt);
+      }
+
+      // ---------------------------------------------------------
+      // Access Control Rules
+      // ---------------------------------------------------------
+
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() && isValidGuitarSong(request.resource.data);
+      allow update: if isDocOwner() &&
+        areImmutableSongFieldsUnchanged() &&
+        isValidGuitarSong(request.resource.data);
+      allow delete: if isDocOwner();
+    }

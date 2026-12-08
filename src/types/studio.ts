@@ -28,6 +28,7 @@ export type TrackMode = "chord" | "solo" | "auto";
 
 export interface Song {
   id: string;
+  ownerId?: string;
   title: string;
   artist: string | null;
   bpm: number;
@@ -38,6 +39,11 @@ export interface Song {
   chordEvents: ChordEvent[];
   mediaType: MediaType;
   youtubeUrl: string | null;
+  backingStoragePath?: string | null;
+  backingFileName?: string | null;
+  backingMime?: string | null;
+  vocalStoragePath?: string | null;
+  vocalFileName?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -53,6 +59,11 @@ export interface SongInput {
   chordEvents?: ChordEvent[];
   mediaType?: MediaType;
   youtubeUrl?: string | null;
+  backingStoragePath?: string | null;
+  backingFileName?: string | null;
+  backingMime?: string | null;
+  vocalStoragePath?: string | null;
+  vocalFileName?: string | null;
 }
 
 export interface ParsedSegment {

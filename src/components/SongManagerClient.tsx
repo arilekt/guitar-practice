@@ -11,6 +11,9 @@ import {
   Upload,
   Music2,
   HardDrive,
+  Cloud,
+  LogIn,
+  LogOut,
   Save,
   Sparkles,
   FileAudio,
@@ -19,12 +22,22 @@ import {
 import type { ChordEvent, MediaType, Song, StrumPatternId } from "@/types/studio";
 import { parseChordSheet } from "@/lib/chord-parser";
 import { STRUM_PATTERNS } from "@/lib/strum-patterns";
+import { useAuth } from "@/lib/auth-context";
+import {
+  createCloudSong,
+  deleteCloudSong,
+  duplicateCloudSong,
+  listCloudSongs,
+  resolveSongMedia,
+  updateCloudSong,
+  uploadBackingTrackToCloud,
+  uploadVocalStemToCloud,
+} from "@/lib/cloud-songs";
 import {
   createSong,
   deleteLocalMedia,
   deleteSong,
   duplicateSong,
-  getLocalMedia,
   listSongs,
   saveBackingTrack,
   saveVocalStem,
@@ -46,22 +59,74 @@ Am         F          G        C
 พร้อมส่งเข้าโหมด Tap-to-Sync และ Blueprint Studio`;
 
 export function SongManagerClient() {
+  const {
+    user,
+    loading: authLoading,
+    firebaseConfigured,
+    authError,
+    signInWithGoogle,
+    signOutUser,
+  } = useAuth();
   const [songs, setSongs] = useState<Song[]>([]);
+  const [loadingSongs, setLoadingSongs] = useState(true);
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  // Load songs from IndexedDB on mount
+  // Load songs from Firestore when signed in, or IndexedDB when signed out
   useEffect(() => {
+    if (authLoading) return;
     let cancelled = false;
-    listSongs().then((loaded) => {
-      if (cancelled) return;
-      setSongs(loaded);
-      setSelectedId((prev) => prev ?? loaded[0]?.id ?? null);
-    });
+    setLoadingSongs(true);
+
+    const load = async () => {
+      try {
+        if (user) {
+          let cloudSongs = await listCloudSongs(user.uid);
+          if (cloudSongs.length === 0) {
+            const seeded = await createCloudSong(user.uid, {
+              title: "เช้าวันใหม่ (Demo Blueprint)",
+              artist: "Guitar Blueprint Studio",
+              bpm: 84,
+              transpose: 0,
+              strumPattern: "pop",
+              rawChordText: DEFAULT_TEMPLATE,
+              mediaType: "none",
+            });
+            cloudSongs = [seeded];
+          }
+          if (cancelled) return;
+          setSongs(cloudSongs);
+          setSelectedId((prev) =>
+            prev && cloudSongs.some((s) => s.id === prev) ? prev : cloudSongs[0]?.id ?? null
+          );
+        } else {
+          const localSongs = await listSongs();
+          if (cancelled) return;
+          setSongs(localSongs);
+          setSelectedId((prev) =>
+            prev && localSongs.some((s) => s.id === prev) ? prev : localSongs[0]?.id ?? null
+          );
+        }
+      } catch (err) {
+        console.error("Failed to load songs:", err);
+        const fallback = await listSongs().catch(() => []);
+        if (!cancelled) {
+          setSongs(fallback);
+          setSelectedId((prev) =>
+            prev && fallback.some((s) => s.id === prev) ? prev : fallback[0]?.id ?? null
+          );
+          setStatusMsg("เชื่อมต่อ Firestore ไม่ได้ (แสดงเพลงในเครื่องแทน — ตรวจ Firestore Rules)");
+        }
+      } finally {
+        if (!cancelled) setLoadingSongs(false);
+      }
+    };
+
+    void load();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [user, authLoading]);
 
   // Editor form state
   const [title, setTitle] = useState("");
@@ -103,7 +168,9 @@ export function SongManagerClient() {
     setStatusMsg(null);
 
     let cancelled = false;
-    getLocalMedia(selectedSong.id).then(async (asset) => {
+    resolveSongMedia(selectedSong, (msg) => {
+      if (!cancelled && msg) setStatusMsg(msg);
+    }).then(async (asset) => {
       if (cancelled) return;
       let blob = asset?.backingTrackBlob ?? null;
       let name = asset?.backingTrackName ?? "";
@@ -175,18 +242,21 @@ export function SongManagerClient() {
   const handleCreateSong = async () => {
     setSaving(true);
     try {
-      const created = await createSong({
+      const payload = {
         title: "เพลงใหม่ (Untitled)",
         artist: "",
         bpm: 84,
         transpose: 0,
         strumPattern: "pop",
         rawChordText: DEFAULT_TEMPLATE,
-        mediaType: "none",
-      });
+        mediaType: "none" as MediaType,
+      };
+      const created = user
+        ? await createCloudSong(user.uid, payload)
+        : await createSong(payload);
       setSongs((prev) => [created, ...prev]);
       setSelectedId(created.id);
-      setStatusMsg("สร้างเพลงใหม่แล้ว");
+      setStatusMsg(user ? "สร้างเพลงใหม่บน Cloud แล้ว" : "สร้างเพลงใหม่แล้ว");
     } catch {
       setStatusMsg("สร้างเพลงไม่สำเร็จ");
     } finally {
@@ -199,7 +269,7 @@ export function SongManagerClient() {
     setSaving(true);
     try {
       const eventsToSave = overrideEvents ?? parsed.chordEvents;
-      const updated = await updateSong(selectedId, {
+      const patch = {
         title,
         artist: artist || null,
         bpm,
@@ -210,11 +280,16 @@ export function SongManagerClient() {
         chordEvents: eventsToSave,
         mediaType,
         youtubeUrl: null,
-      });
+      };
+      const updated = user
+        ? await updateCloudSong(user.uid, selectedId, patch)
+        : await updateSong(selectedId, patch);
       if (!updated) throw new Error("Update failed");
       setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
       setChordEvents(updated.chordEvents);
-      setStatusMsg("บันทึกข้อมูลและ Timestamps เรียบร้อย");
+      setStatusMsg(
+        user ? "บันทึกขึ้น Firestore เรียบร้อย" : "บันทึกข้อมูลและ Timestamps เรียบร้อย"
+      );
     } catch {
       setStatusMsg("บันทึกไม่สำเร็จ");
     } finally {
@@ -223,16 +298,20 @@ export function SongManagerClient() {
   };
 
   const handleDuplicate = async (id: string) => {
-    const copy = await duplicateSong(id);
+    const copy = user
+      ? await duplicateCloudSong(user.uid, id)
+      : await duplicateSong(id);
     if (!copy) return;
     setSongs((prev) => [copy, ...prev]);
     setSelectedId(copy.id);
   };
 
   const handleDelete = async (id: string) => {
-    const ok = await deleteSong(id);
+    const ok = user
+      ? await deleteCloudSong(user.uid, id)
+      : await deleteSong(id);
     if (!ok) return;
-    await deleteLocalMedia(id);
+    if (!user) await deleteLocalMedia(id);
     setSongs((prev) => {
       const next = prev.filter((s) => s.id !== id);
       if (selectedId === id) {
@@ -258,15 +337,43 @@ export function SongManagerClient() {
     setMediaType(nextType);
     setDecodingAudio(true);
 
+    let wfDuration = "";
     try {
       const wf = await extractWaveformPeaks(file, 700);
       setWaveform(wf);
-      setStatusMsg(`โหลดไฟล์ ${file.name} ลง IndexedDB แล้ว (${wf.durationSec.toFixed(1)}s)`);
+      wfDuration = ` (${wf.durationSec.toFixed(1)}s)`;
     } catch {
       setWaveform(null);
-      setStatusMsg("บันทึกไฟล์แล้ว แต่ไม่สามารถ decode waveform จากไฟล์นี้ได้");
     } finally {
       setDecodingAudio(false);
+    }
+
+    if (user) {
+      setSaving(true);
+      setStatusMsg(`กำลังอัปโหลด ${file.name} ขึ้น Firebase Storage...`);
+      try {
+        const { storagePath } = await uploadBackingTrackToCloud(user.uid, selectedId, file);
+        setSongs((prev) =>
+          prev.map((s) =>
+            s.id === selectedId
+              ? {
+                  ...s,
+                  mediaType: nextType,
+                  backingStoragePath: storagePath,
+                  backingFileName: file.name,
+                  backingMime: file.type || "audio/mpeg",
+                }
+              : s
+          )
+        );
+        setStatusMsg(`อัปโหลดขึ้น Cloud + เก็บในเครื่องแล้ว${wfDuration}`);
+      } catch {
+        setStatusMsg(`เก็บในเครื่องแล้ว${wfDuration} แต่อัปโหลดขึ้น Cloud ไม่สำเร็จ (ตรวจ Storage Rules/CORS)`);
+      } finally {
+        setSaving(false);
+      }
+    } else {
+      setStatusMsg(`โหลดไฟล์ ${file.name} ลงเครื่องแล้ว${wfDuration}`);
     }
   };
 
@@ -277,7 +384,27 @@ export function SongManagerClient() {
     if (!file || !selectedId) return;
     await saveVocalStem(selectedId, file, file.name);
     setVocalName(file.name);
-    setStatusMsg(`บันทึก Vocal Stem (${file.name}) สำหรับ A/B Compare แล้ว`);
+    if (user) {
+      setSaving(true);
+      setStatusMsg(`กำลังอัปโหลด Vocal Stem ขึ้น Cloud...`);
+      try {
+        const { storagePath } = await uploadVocalStemToCloud(user.uid, selectedId, file);
+        setSongs((prev) =>
+          prev.map((s) =>
+            s.id === selectedId
+              ? { ...s, vocalStoragePath: storagePath, vocalFileName: file.name }
+              : s
+          )
+        );
+        setStatusMsg(`อัปโหลด Vocal Stem (${file.name}) ขึ้น Cloud + เครื่องแล้ว`);
+      } catch {
+        setStatusMsg(`บันทึก Vocal Stem ในเครื่องแล้ว แต่อัปโหลดขึ้น Cloud ไม่สำเร็จ`);
+      } finally {
+        setSaving(false);
+      }
+    } else {
+      setStatusMsg(`บันทึก Vocal Stem (${file.name}) สำหรับ A/B Compare แล้ว`);
+    }
   };
 
   return (
@@ -299,16 +426,48 @@ export function SongManagerClient() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-mono border border-white/10 bg-[#181b21] text-zinc-400">
-              <HardDrive className="h-3 w-3" />
-              Local Browser DB
-            </span>
+          <div className="flex items-center gap-2">
+            {firebaseConfigured && (
+              user ? (
+                <div className="flex items-center gap-1.5">
+                  <span className="hidden md:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-mono border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
+                    <Cloud className="h-3 w-3" />
+                    {user.email || "Cloud Sync"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void signOutUser()}
+                    className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181b21] px-2.5 py-1.5 text-xs text-zinc-300 hover:border-white/20 hover:text-white transition-colors"
+                    title="ออกจากระบบ"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">ออก</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void signInWithGoogle()}
+                  disabled={authLoading}
+                  className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#181b21] px-3 py-1.5 text-xs font-medium text-stone-100 hover:border-amber-500/50 hover:text-amber-300 transition-colors"
+                >
+                  <LogIn className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Sign in</span>
+                </button>
+              )
+            )}
+
+            {!user && (
+              <span className="hidden md:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-mono border border-white/10 bg-[#181b21] text-zinc-400">
+                <HardDrive className="h-3 w-3" />
+                Local Only
+              </span>
+            )}
 
             {selectedId && (
               <Link
                 href={`/play?id=${encodeURIComponent(selectedId)}`}
-                className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+                className="hidden sm:inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
               >
                 <Play className="h-4 w-4 fill-current" />
                 เข้าห้องซ้อม
@@ -316,15 +475,20 @@ export function SongManagerClient() {
             )}
           </div>
         </div>
+        {authError && (
+          <div className="border-t border-red-500/30 bg-red-500/10 px-4 py-1.5 text-center text-xs text-red-300">
+            {authError}
+          </div>
+        )}
       </header>
 
       {/* Main 2-Column Workspace */}
-      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-[296px_1fr]">
+      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-3 sm:p-4 pb-24 sm:pb-4 lg:grid-cols-[296px_1fr]">
         {/* Left Sidebar: Song Library */}
-        <aside className="studio-surface rounded-2xl p-3.5 flex flex-col gap-3 lg:h-[calc(100vh-92px)] lg:sticky lg:top-[76px]">
+        <aside className="studio-surface rounded-2xl p-3.5 flex flex-col gap-3 max-h-64 lg:max-h-none lg:h-[calc(100vh-92px)] lg:sticky lg:top-[76px]">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-zinc-300">
-              คลังเพลง ({songs.length})
+              คลังเพลง ({loadingSongs ? "..." : songs.length})
             </span>
             <button
               type="button"
@@ -444,7 +608,7 @@ export function SongManagerClient() {
             <>
               {/* Workspace Tab Bar + Global Save Action */}
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center rounded-xl border border-white/[0.08] bg-[#131519] p-1 text-xs">
+                <div className="flex max-w-full overflow-x-auto items-center rounded-xl border border-white/[0.08] bg-[#131519] p-1 text-xs">
                   {(
                     [
                       { id: "chords", label: "เนื้อเพลงและคอร์ด" },
@@ -456,7 +620,7 @@ export function SongManagerClient() {
                       key={tab.id}
                       type="button"
                       onClick={() => setActiveTab(tab.id)}
-                      className={`cursor-pointer rounded-lg px-3.5 py-2 font-medium transition-colors ${
+                      className={`cursor-pointer whitespace-nowrap rounded-lg px-3.5 py-2 font-medium transition-colors ${
                         activeTab === tab.id
                           ? "bg-[#232730] text-amber-400 font-semibold"
                           : "text-zinc-400 hover:text-stone-200"
@@ -703,6 +867,28 @@ export function SongManagerClient() {
           )}
         </section>
       </main>
+
+      {/* Mobile Sticky Practice CTA */}
+      {selectedId && (
+        <div className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/10 bg-[#101216]/95 backdrop-blur-md px-3 py-2.5 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleSaveSong()}
+            disabled={saving}
+            className="cursor-pointer flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 py-2.5 text-xs font-semibold text-emerald-300 disabled:opacity-50"
+          >
+            <Save className="h-4 w-4" />
+            {saving ? "กำลังบันทึก..." : "บันทึก"}
+          </button>
+          <Link
+            href={`/play?id=${encodeURIComponent(selectedId)}`}
+            className="flex-[1.4] inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 py-2.5 text-sm font-semibold text-zinc-950"
+          >
+            <Play className="h-4 w-4 fill-current" />
+            เข้าห้องซ้อม
+          </Link>
+        </div>
+      )}
     </div>
   );
 }

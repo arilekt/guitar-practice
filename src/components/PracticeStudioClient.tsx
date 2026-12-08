@@ -29,7 +29,8 @@ import {
   strokeSymbol,
   type StrumStroke,
 } from "@/lib/strum-patterns";
-import { getLocalMedia, saveBackingTrack } from "@/lib/local-db";
+import { saveBackingTrack } from "@/lib/local-db";
+import { resolveSongMedia } from "@/lib/cloud-songs";
 import { withBasePath } from "@/lib/asset-path";
 import {
   BackingAudioEngine,
@@ -99,6 +100,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [vocalCut, setVocalCut] = useState(0);
   const [vocalStemMix, setVocalStemMix] = useState(0);
   const [hasLocalBacking, setHasLocalBacking] = useState(false);
+  const [cloudMediaStatus, setCloudMediaStatus] = useState<string | null>(null);
   const [vocalStemBlob, setVocalStemBlob] = useState<Blob | null>(null);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
 
@@ -376,7 +378,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     engineRef.current = engine;
 
     let cancelled = false;
-    getLocalMedia(song.id).then(async (asset) => {
+    resolveSongMedia(song, (msg) => {
+      if (!cancelled) setCloudMediaStatus(msg);
+    }).then(async (asset) => {
       if (cancelled) return;
       let backingBlob = asset?.backingTrackBlob ?? null;
 
@@ -633,10 +637,15 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0b0c0e] text-[#f5f5f4]">
+    <div className="min-h-screen flex flex-col bg-[#0b0c0e] text-[#f5f5f4] overflow-x-hidden">
+      {cloudMediaStatus && (
+        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-1.5 text-center text-xs text-amber-300">
+          {cloudMediaStatus}
+        </div>
+      )}
       {/* Studio Top Bar */}
       <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#101216]/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 sm:py-2.5">
           {/* Left: Back + Song Identity */}
           <div className="flex items-center gap-3 min-w-0">
             <Link
