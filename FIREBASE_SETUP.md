@@ -36,3 +36,7 @@ gcloud storage buckets update gs://<BUCKET_NAME> --cors-file=firebase/cors.json
 ## 4. GitHub Actions Secrets
 ตั้งค่าครบทั้ง 6 ตัวแล้วใน repo `arilekt/guitar-practice` (`NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET`, `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`, `NEXT_PUBLIC_FIREBASE_APP_ID`)
 - ตรวจสอบได้ที่: GitHub Repo -> **Settings** -> **Secrets and variables** -> **Actions**
+
+## 5. เปิด Firebase AI Logic (สำหรับให้ AI แกะคอร์ดและเนื้อเพลงอัตโนมัติตอนอัปโหลด MP3)
+1. เข้า Firebase Console -> เมนู **AI Logic** (ด้านซ้าย) -> กด **Get Started**
+2. เลือก **Gemini Developer API** -> กดเปิดใช้งาน (ไม่ต้องใส่ API key เพิ่มในโค้ด ใช้ผ่าน Firebase SDK ตรงๆ)

@@ -45,6 +45,8 @@ import {
 } from "@/lib/local-db";
 import { withBasePath } from "@/lib/asset-path";
 import { extractWaveformPeaks, type WaveformData } from "@/lib/audio/backing-engine";
+import { analyzeAudioFile } from "@/lib/audio/audio-analyzer";
+import { generateChordsWithAI } from "@/lib/ai-chord-helper";
 import { TapToSyncEditor } from "@/components/TapToSyncEditor";
 import { GuitarTunerPanel } from "@/components/GuitarTunerPanel";
 
@@ -146,6 +148,7 @@ export function SongManagerClient() {
   const [decodingAudio, setDecodingAudio] = useState(false);
 
   const [saving, setSaving] = useState(false);
+  const [aiGenerating, setAiGenerating] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"chords" | "sync" | "tuner">("chords");
 
@@ -321,6 +324,176 @@ export function SongManagerClient() {
     });
   };
 
+  const handleAiGenerateForCurrentSong = async () => {
+    if (!selectedId) return;
+    setAiGenerating(true);
+    setStatusMsg(
+      backingBlob
+        ? "AI กำลังฟังไฟล์เสียงและแกะคอร์ด + เนื้อเพลง..."
+        : "AI กำลังหาคอร์ดและเนื้อเพลงจากชื่อเพลง..."
+    );
+    try {
+      const aiRes = await generateChordsWithAI({
+        file: backingBlob,
+        mimeType: backingBlob?.type || "audio/mpeg",
+        title: title || selectedSong?.title || "",
+        artist: artist || selectedSong?.artist || "",
+        bpm,
+      });
+
+      setTitle(aiRes.title);
+      setArtist(aiRes.artist);
+      setBpm(aiRes.bpm);
+      setStrumPattern(aiRes.strumPattern);
+      setRawChordText(aiRes.rawChordText);
+
+      const reparsed = parseChordSheet(aiRes.rawChordText, aiRes.bpm, []);
+      setChordEvents(reparsed.chordEvents);
+
+      const patch = {
+        title: aiRes.title,
+        artist: aiRes.artist || null,
+        bpm: aiRes.bpm,
+        transpose,
+        strumPattern: aiRes.strumPattern,
+        rawChordText: aiRes.rawChordText,
+        uniqueChords: reparsed.uniqueChords,
+        chordEvents: reparsed.chordEvents,
+        mediaType,
+        youtubeUrl: null,
+      };
+      const updated = user
+        ? await updateCloudSong(user.uid, selectedId, patch)
+        : await updateSong(selectedId, patch);
+      if (updated) {
+        setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      }
+      setStatusMsg(
+        `AI แกะคอร์ดสำเร็จ (${reparsed.uniqueChords.length} คอร์ด · BPM ${aiRes.bpm}) และบันทึกแล้ว`
+      );
+    } catch (err) {
+      setStatusMsg(
+        err instanceof Error ? err.message : "AI แกะคอร์ดไม่สำเร็จ"
+      );
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleQuickCreateFromAudio = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    const nextType: MediaType = file.type.startsWith("video/")
+      ? "local-video"
+      : "local-audio";
+
+    setSaving(true);
+    setDecodingAudio(true);
+    setStatusMsg(`กำลังวิเคราะห์ชื่อเพลงและ BPM จาก ${file.name}...`);
+
+    try {
+      const analyzed = await analyzeAudioFile(file);
+
+      let finalTitle = analyzed.title;
+      let finalArtist = analyzed.artist;
+      let finalBpm = analyzed.bpm;
+      let finalStrum: StrumPatternId = "pop";
+      let finalRawText = DEFAULT_TEMPLATE;
+      let aiNote = "";
+
+      if (firebaseConfigured) {
+        setAiGenerating(true);
+        setStatusMsg(
+          `พบ BPM ~${analyzed.bpm} · AI กำลังฟังเพลงและแกะคอร์ด + เนื้อเพลง...`
+        );
+        try {
+          const aiRes = await generateChordsWithAI({
+            file,
+            mimeType: file.type || "audio/mpeg",
+            title: analyzed.title,
+            artist: analyzed.artist,
+            bpm: analyzed.bpm,
+          });
+          finalTitle = aiRes.title;
+          finalArtist = aiRes.artist;
+          finalBpm = aiRes.bpm;
+          finalStrum = aiRes.strumPattern;
+          finalRawText = aiRes.rawChordText;
+          aiNote = " + AI แกะคอร์ดแล้ว";
+        } catch (err) {
+          aiNote =
+            err instanceof Error
+              ? ` (ข้าม AI: ${err.message})`
+              : " (ข้าม AI)";
+        } finally {
+          setAiGenerating(false);
+        }
+      }
+
+      const payload = {
+        title: finalTitle,
+        artist: finalArtist || null,
+        bpm: finalBpm,
+        transpose: 0,
+        strumPattern: finalStrum,
+        rawChordText: finalRawText,
+        mediaType: nextType,
+      };
+
+      let created = user
+        ? await createCloudSong(user.uid, payload)
+        : await createSong(payload);
+
+      await saveBackingTrack(created.id, file, file.name, file.type || "audio/mpeg");
+
+      if (user) {
+        setStatusMsg(
+          `กำลังอัปโหลด ${file.name} ขึ้น Cloud...`
+        );
+        try {
+          const { storagePath } = await uploadBackingTrackToCloud(
+            user.uid,
+            created.id,
+            file
+          );
+          created = {
+            ...created,
+            backingStoragePath: storagePath,
+            backingFileName: file.name,
+            backingMime: file.type || "audio/mpeg",
+          };
+          setStatusMsg(
+            `สร้าง "${created.title}" (BPM ~${finalBpm})${aiNote} + อัปโหลดขึ้น Cloud แล้ว`
+          );
+        } catch {
+          setStatusMsg(
+            `สร้าง "${created.title}" (BPM ~${finalBpm})${aiNote} ในเครื่องแล้ว แต่อัปโหลด Storage ไม่สำเร็จ`
+          );
+        }
+      } else {
+        setStatusMsg(
+          `สร้าง "${created.title}" (BPM ~${finalBpm})${aiNote} และโหลดไฟล์เสียงแล้ว`
+        );
+      }
+
+      setSongs((prev) => [created, ...prev]);
+      setSelectedId(created.id);
+      setBackingBlob(file);
+      setBackingName(file.name);
+      setWaveform(analyzed.waveform);
+      setActiveTab("chords");
+    } catch {
+      setStatusMsg("สร้างเพลงจากไฟล์เสียงไม่สำเร็จ");
+    } finally {
+      setDecodingAudio(false);
+      setSaving(false);
+    }
+  };
+
   const handleBackingFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -338,10 +511,35 @@ export function SongManagerClient() {
     setDecodingAudio(true);
 
     let wfDuration = "";
+    let detectedBpm: number | null = null;
     try {
-      const wf = await extractWaveformPeaks(file, 700);
-      setWaveform(wf);
-      wfDuration = ` (${wf.durationSec.toFixed(1)}s)`;
+      const analyzed = await analyzeAudioFile(file);
+      setWaveform(analyzed.waveform);
+      if (analyzed.durationSec > 0) {
+        wfDuration = ` (${analyzed.durationSec.toFixed(1)}s · BPM ~${analyzed.bpm})`;
+      }
+      detectedBpm = analyzed.bpm;
+
+      // Auto-fill title/artist/BPM if still using default template values
+      const shouldAutoFillMeta =
+        title.trim() === "" || title.trim() === "เพลงใหม่ (Untitled)";
+      if (shouldAutoFillMeta) {
+        setTitle(analyzed.title);
+        if (!artist.trim() && analyzed.artist) setArtist(analyzed.artist);
+        setBpm(analyzed.bpm);
+        const metaPatch = {
+          title: analyzed.title,
+          artist: artist.trim() || analyzed.artist || null,
+          bpm: analyzed.bpm,
+          mediaType: nextType,
+        };
+        const updated = user
+          ? await updateCloudSong(user.uid, selectedId, metaPatch)
+          : await updateSong(selectedId, metaPatch);
+        if (updated) {
+          setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        }
+      }
     } catch {
       setWaveform(null);
     } finally {
@@ -373,7 +571,9 @@ export function SongManagerClient() {
         setSaving(false);
       }
     } else {
-      setStatusMsg(`โหลดไฟล์ ${file.name} ลงเครื่องแล้ว${wfDuration}`);
+      setStatusMsg(
+        `โหลดไฟล์ ${file.name} ลงเครื่องแล้ว${wfDuration}${detectedBpm ? "" : ""}`
+      );
     }
   };
 
@@ -490,15 +690,33 @@ export function SongManagerClient() {
             <span className="text-xs font-semibold text-zinc-300">
               คลังเพลง ({loadingSongs ? "..." : songs.length})
             </span>
-            <button
-              type="button"
-              onClick={handleCreateSong}
-              disabled={saving}
-              className="cursor-pointer inline-flex items-center gap-1 rounded-lg bg-[#1b1e24] border border-white/10 px-2.5 py-1.5 text-xs font-medium text-amber-400 hover:border-amber-500/40 hover:bg-amber-500/10 transition-colors"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              เพิ่มเพลง
-            </button>
+            <div className="flex items-center gap-1.5">
+              <label
+                className={`cursor-pointer inline-flex items-center gap-1 rounded-lg bg-amber-500/15 border border-amber-500/40 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 transition-colors ${
+                  saving ? "opacity-50 pointer-events-none" : ""
+                }`}
+                title="เลือกไฟล์ MP3/WAV เพื่อสร้างเพลง + ดึงชื่อและ BPM อัตโนมัติ"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                อัปโหลด MP3
+                <input
+                  type="file"
+                  accept="audio/*,video/mp4"
+                  onChange={handleQuickCreateFromAudio}
+                  disabled={saving}
+                  className="hidden"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={handleCreateSong}
+                disabled={saving}
+                className="cursor-pointer inline-flex items-center gap-1 rounded-lg bg-[#1b1e24] border border-white/10 px-2 py-1.5 text-xs font-medium text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+                title="สร้างเพลงเปล่า"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="relative">
@@ -719,14 +937,27 @@ export function SongManagerClient() {
                   {/* Raw Chord Input + Live Parsed Preview */}
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
                           <Sparkles className="h-3.5 w-3.5 text-amber-400" />
                           เนื้อเพลงและคอร์ด ([C] หรือคอร์ดบนบรรทัด)
                         </span>
-                        <span className="font-mono text-xs text-amber-400 tabular-nums">
-                          {parsed.chordEvents.length} events
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {firebaseConfigured && (
+                            <button
+                              type="button"
+                              onClick={() => void handleAiGenerateForCurrentSong()}
+                              disabled={aiGenerating || saving}
+                              className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 transition-colors disabled:opacity-50"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              {aiGenerating ? "AI กำลังแกะ..." : "AI แกะคอร์ด/เนื้อเพลง"}
+                            </button>
+                          )}
+                          <span className="font-mono text-xs text-amber-400 tabular-nums">
+                            {parsed.chordEvents.length} events
+                          </span>
+                        </div>
                       </div>
                       <textarea
                         rows={14}
