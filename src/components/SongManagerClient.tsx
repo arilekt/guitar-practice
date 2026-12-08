@@ -168,7 +168,6 @@ export function SongManagerClient() {
     setRawChordText(selectedSong.rawChordText);
     setMediaType(selectedSong.mediaType === "youtube" ? "none" : selectedSong.mediaType);
     setChordEvents(selectedSong.chordEvents ?? []);
-    setStatusMsg(null);
 
     let cancelled = false;
     resolveSongMedia(selectedSong, (msg) => {

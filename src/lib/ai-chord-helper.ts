@@ -56,6 +56,49 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function extractJsonObject(raw: string): Partial<AiChordGenerationResult> {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error("AI response did not contain JSON");
+  }
+  return JSON.parse(candidate.slice(start, end + 1)) as Partial<AiChordGenerationResult>;
+}
+
+function normalizeResult(
+  parsed: Partial<AiChordGenerationResult>,
+  fallbackTitle: string,
+  fallbackArtist: string,
+  fallbackBpm: number
+): AiChordGenerationResult {
+  const rawChordText = (parsed.rawChordText ?? "").trim();
+  if (!rawChordText) {
+    throw new Error("AI returned empty chord sheet");
+  }
+
+  const rawBpm = Number(parsed.bpm);
+  const bpm = Number.isFinite(rawBpm)
+    ? Math.max(40, Math.min(220, Math.round(rawBpm)))
+    : fallbackBpm;
+
+  const strumPattern = VALID_PATTERNS.includes(
+    parsed.strumPattern as StrumPatternId
+  )
+    ? (parsed.strumPattern as StrumPatternId)
+    : "pop";
+
+  return {
+    title: (parsed.title || fallbackTitle || "Untitled Song").trim(),
+    artist: (parsed.artist ?? fallbackArtist ?? "").trim(),
+    bpm,
+    strumPattern,
+    rawChordText,
+  };
+}
+
 export async function generateChordsWithAI(params: {
   file?: Blob | null;
   mimeType?: string;
@@ -69,50 +112,87 @@ export async function generateChordsWithAI(params: {
   }
 
   const ai = getAI(app, { backend: new GoogleAIBackend() });
+  const fallbackTitle = params.title || "Untitled Song";
+  const fallbackArtist = params.artist || "";
+  const fallbackBpm = params.bpm ?? 90;
 
-  const hasAudio =
-    Boolean(params.file) &&
-    (params.file?.size ?? 0) > 0 &&
-    (params.file?.size ?? 0) <= MAX_INLINE_AUDIO_BYTES;
-
-  const prompt = [
-    "You are an expert guitar transcriber and Thai/International chord sheet author.",
-    hasAudio
-      ? "Listen carefully to the attached audio track and transcribe its guitar chords, song structure, lyrics (in the original language of the song), tempo (BPM), and strumming style."
-      : "Generate an accurate guitar chord sheet with lyrics (in the original language of the song), tempo (BPM), and strumming style for this song.",
-    `Hint title: ${params.title || "Unknown"}`,
-    params.artist ? `Hint artist: ${params.artist}` : "",
-    params.bpm ? `Estimated BPM from audio: ${params.bpm}` : "",
-    "",
+  const formatRules = [
     "Formatting rules for rawChordText:",
     "- Use section headers on their own line: [Intro], [Verse 1], [Pre-Chorus], [Chorus], [Bridge], [Outro].",
     "- Put standard guitar chord names inside square brackets directly inline before the word/syllable where the chord changes, e.g.: [A]ทำไมเธอต้องยิ้ม ทุกทีที่[E]เดินสวนกัน",
     "- For instrumental sections, separate chords with spaces, e.g.: [A]  [E]  [F#m]  [D]",
     "- Use clean standard chord notation only (e.g., C, G, Am, F#m, Bm7, Dsus4, C/E).",
     "- Keep the song playable on acoustic/electric guitar in the original key.",
+  ].join("\n");
+
+  const candidateModels = [
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+  ];
+  let lastError: unknown = null;
+
+  // 1) Primary strategy: Google Search Grounding (fast & accurate for known Thai/international songs)
+  if (params.title && params.title !== "เพลงใหม่ (Untitled)") {
+    const searchPrompt = [
+      `Search the web for the accurate guitar chords, full lyrics, original key, and BPM of the song "${params.title}"${params.artist ? ` by "${params.artist}"` : ""}.`,
+      params.bpm ? `Audio estimated BPM hint: ${params.bpm}` : "",
+      formatRules,
+      "",
+      'Return ONLY a valid JSON object with keys: "title" (string), "artist" (string), "bpm" (integer 40..220), "strumPattern" ("pop"|"ballad"|"folk"|"rock"|"fingerpick"), "rawChordText" (string). Do not include any extra explanation outside the JSON.',
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    for (const modelName of candidateModels) {
+      try {
+        const searchModel = getGenerativeModel(ai, {
+          model: modelName,
+          tools: [{ googleSearch: {} }],
+          generationConfig: {
+            temperature: 0.2,
+          },
+        });
+        const result = await searchModel.generateContent(searchPrompt);
+        const parsed = extractJsonObject(result.response.text());
+        return normalizeResult(parsed, fallbackTitle, fallbackArtist, fallbackBpm);
+      } catch (err) {
+        console.error(`[AI Chord Helper] ${modelName} (googleSearch) failed:`, err);
+        lastError = err;
+      }
+    }
+  }
+
+  // 2) Fallback strategy: Listen to uploaded audio (or structured text generation)
+  const hasAudio =
+    Boolean(params.file) &&
+    (params.file?.size ?? 0) > 0 &&
+    (params.file?.size ?? 0) <= MAX_INLINE_AUDIO_BYTES;
+
+  const fallbackPrompt = [
+    "You are an expert guitar transcriber and Thai/International chord sheet author.",
+    hasAudio
+      ? "Listen carefully to the attached audio track and transcribe its guitar chords, song structure, lyrics (in the original language), tempo (BPM), and strumming style."
+      : "Generate an accurate guitar chord sheet with lyrics (in the original language), tempo (BPM), and strumming style for this song.",
+    `Hint title: ${fallbackTitle}`,
+    fallbackArtist ? `Hint artist: ${fallbackArtist}` : "",
+    params.bpm ? `Estimated BPM from audio: ${params.bpm}` : "",
+    formatRules,
   ]
     .filter(Boolean)
     .join("\n");
 
-  const parts: Array<string | Part> = [prompt];
-
+  const parts: Array<string | Part> = [fallbackPrompt];
   if (hasAudio && params.file) {
     const base64 = await blobToBase64(params.file);
-    const mime =
-      params.mimeType ||
-      params.file.type ||
-      "audio/mpeg";
     parts.push({
       type: "inlineData",
       inlineData: {
         data: base64,
-        mimeType: mime,
+        mimeType: params.mimeType || params.file.type || "audio/mpeg",
       },
     });
   }
-
-  const candidateModels = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
-  let lastError: unknown = null;
 
   for (const modelName of candidateModels) {
     try {
@@ -124,50 +204,30 @@ export async function generateChordsWithAI(params: {
           temperature: 0.3,
         },
       });
-
       const result = await model.generateContent(parts);
-      const text = result.response.text();
-      const parsed = JSON.parse(text) as Partial<AiChordGenerationResult>;
-
-      const rawChordText = (parsed.rawChordText ?? "").trim();
-      if (!rawChordText) {
-        throw new Error("AI returned empty chord sheet");
-      }
-
-      const rawBpm = Number(parsed.bpm);
-      const bpm = Number.isFinite(rawBpm)
-        ? Math.max(40, Math.min(220, Math.round(rawBpm)))
-        : params.bpm ?? 90;
-
-      const strumPattern = VALID_PATTERNS.includes(
-        parsed.strumPattern as StrumPatternId
-      )
-        ? (parsed.strumPattern as StrumPatternId)
-        : "pop";
-
-      return {
-        title: (parsed.title || params.title || "Untitled Song").trim(),
-        artist: (parsed.artist ?? params.artist ?? "").trim(),
-        bpm,
-        strumPattern,
-        rawChordText,
-      };
+      const parsed = JSON.parse(result.response.text()) as Partial<AiChordGenerationResult>;
+      return normalizeResult(parsed, fallbackTitle, fallbackArtist, fallbackBpm);
     } catch (err) {
+      console.error(`[AI Chord Helper] ${modelName} (fallback) failed:`, err);
       lastError = err;
     }
   }
 
   const msg =
     lastError instanceof Error ? lastError.message : String(lastError ?? "");
+  const shortReason = msg.length > 140 ? `${msg.slice(0, 140)}...` : msg;
+  if (msg.toLowerCase().includes("appcheck") || msg.includes("app-check")) {
+    throw new Error(
+      `ติด App Check/reCAPTCHA (ตรวจว่าเพิ่ม arilekt.github.io ใน reCAPTCHA Enterprise key แล้ว): ${shortReason}`
+    );
+  }
   if (
     msg.includes("PERMISSION_DENIED") ||
     msg.includes("403") ||
     msg.includes("API has not been used") ||
     msg.includes("not enabled")
   ) {
-    throw new Error(
-      "ยังไม่ได้เปิด Firebase AI Logic ใน Firebase Console (ไปที่เมนู AI Logic > Get Started > Gemini Developer API)"
-    );
+    throw new Error(`Firebase AI Logic ถูกปฏิเสธสิทธิ์ (403): ${shortReason}`);
   }
-  throw new Error("AI แกะคอร์ดไม่สำเร็จ กรุณาลองใหม่");
+  throw new Error(`AI แกะคอร์ดไม่สำเร็จ: ${shortReason || "unknown error"}`);
 }
