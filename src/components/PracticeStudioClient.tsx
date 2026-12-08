@@ -46,6 +46,8 @@ import {
   type GuitarTone,
 } from "@/lib/audio/strum-synth";
 import { BlueprintChordGuide } from "@/components/BlueprintChordGuide";
+import { AboutGuideModal } from "@/components/AboutGuideModal";
+import { AppFooter } from "@/components/AppFooter";
 import {
   HorizontalGuitarStage,
   TAB_PX_PER_MS,
@@ -101,6 +103,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [vocalStemMix, setVocalStemMix] = useState(0);
   const [hasLocalBacking, setHasLocalBacking] = useState(false);
   const [cloudMediaStatus, setCloudMediaStatus] = useState<string | null>(null);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [vocalStemBlob, setVocalStemBlob] = useState<Blob | null>(null);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
 
@@ -1382,6 +1385,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
           </div>
         </section>
       </main>
+
+      <AppFooter onOpenAbout={() => setAboutOpen(true)} />
+      <AboutGuideModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
     </div>
   );
 }

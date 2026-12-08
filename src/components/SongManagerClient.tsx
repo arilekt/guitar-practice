@@ -18,6 +18,7 @@ import {
   Sparkles,
   FileAudio,
   CheckCircle2,
+  BookOpen,
 } from "lucide-react";
 import type { ChordEvent, MediaType, Song, StrumPatternId } from "@/types/studio";
 import { parseChordSheet } from "@/lib/chord-parser";
@@ -49,6 +50,8 @@ import { analyzeAudioFile } from "@/lib/audio/audio-analyzer";
 import { generateChordsWithAI } from "@/lib/ai-chord-helper";
 import { TapToSyncEditor } from "@/components/TapToSyncEditor";
 import { GuitarTunerPanel } from "@/components/GuitarTunerPanel";
+import { AboutGuideModal } from "@/components/AboutGuideModal";
+import { AppFooter } from "@/components/AppFooter";
 
 const DEFAULT_TEMPLATE = `[Verse 1]
 [C]พิมพ์เนื้อเพลงพร้อมคอร์ด [G]ในวงเล็บเหลี่ยม
@@ -151,6 +154,7 @@ export function SongManagerClient() {
   const [aiGenerating, setAiGenerating] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"chords" | "sync" | "tuner">("chords");
+  const [aboutOpen, setAboutOpen] = useState(false);
 
   const selectedSong = useMemo(
     () => songs.find((s) => s.id === selectedId) ?? null,
@@ -626,6 +630,16 @@ export function SongManagerClient() {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAboutOpen(true)}
+              className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181b21] px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-amber-500/40 hover:text-amber-300 transition-colors"
+              title="คู่มือการใช้งานและข้อมูลระบบ"
+            >
+              <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+              <span className="hidden sm:inline">คู่มือ / About</span>
+            </button>
+
             {firebaseConfigured && (
               user ? (
                 <div className="flex items-center gap-1.5">
@@ -1097,6 +1111,17 @@ export function SongManagerClient() {
           )}
         </section>
       </main>
+
+      <AppFooter
+        onOpenAbout={() => setAboutOpen(true)}
+        className="mb-14 sm:mb-0"
+      />
+
+      <AboutGuideModal
+        open={aboutOpen}
+        onClose={() => setAboutOpen(false)}
+        userEmail={user?.email}
+      />
 
       {/* Mobile Sticky Practice CTA */}
       {selectedId && (
