@@ -4,7 +4,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Play,
   Pause,
-  RotateCcw,
+  Square,
+  Rewind,
+  FastForward,
   Save,
   ZoomIn,
   ZoomOut,
@@ -21,7 +23,7 @@ import {
 } from "lucide-react";
 import type { ChordEvent, ParsedLine } from "@/types/studio";
 import { BackingAudioEngine, type WaveformData } from "@/lib/audio/backing-engine";
-import { WaveformCanvas } from "@/components/WaveformCanvas";
+import { MultiTrackSyncTimeline } from "@/components/MultiTrackSyncTimeline";
 import { getChordDefinition } from "@/lib/chord-db";
 import {
   preloadGuitarSamples,
@@ -80,6 +82,7 @@ export function TapToSyncEditor({
   const [cursorIndex, setCursorIndex] = useState(0);
   const [shiftScope, setShiftScope] = useState<ShiftScope>("all");
   const [zoom, setZoom] = useState(1);
+  const [playbackRate, setPlaybackRate] = useState(1);
 
   // Audio mix: Backing track + Guitar Guide synth
   const [guideEnabled, setGuideEnabled] = useState(true);
@@ -127,18 +130,19 @@ export function TapToSyncEditor({
     return map;
   }, [lines]);
 
-  // Active playing chord at `currentMs`
+  // Active playing chord at `currentMs` (handles even out-of-order timestamps)
   const playingEventIndex = useMemo(() => {
     if (chordEvents.length === 0) return -1;
-    let active = -1;
+    let bestIdx = -1;
+    let bestTs = -1;
     for (let i = 0; i < chordEvents.length; i++) {
-      if (chordEvents[i].timestampMs <= currentMs + 40) {
-        active = i;
-      } else {
-        break;
+      const ts = chordEvents[i].timestampMs;
+      if (ts <= currentMs + 40 && ts >= bestTs) {
+        bestTs = ts;
+        bestIdx = i;
       }
     }
-    return active;
+    return bestIdx;
   }, [chordEvents, currentMs]);
 
   const playingEvent = playingEventIndex >= 0 ? chordEvents[playingEventIndex] : null;
@@ -249,6 +253,10 @@ export function TapToSyncEditor({
   useEffect(() => {
     engineRef.current?.setBackingVolume(backingVolume);
   }, [backingVolume]);
+
+  useEffect(() => {
+    engineRef.current?.setPlaybackRate(playbackRate);
+  }, [playbackRate]);
 
   const stopVirtualClock = useCallback(() => {
     if (rafRef.current !== null) {
@@ -417,9 +425,25 @@ export function TapToSyncEditor({
     setLastShiftMsg("ย้อนกลับค่าเวลาก่อนหน้าแล้ว");
   };
 
-  const handleReset = () => {
-    setCursorIndex(0);
+  const handleStop = () => {
+    if (backingBlob && engineRef.current) {
+      engineRef.current.pause();
+    } else {
+      stopVirtualClock();
+    }
+    setIsPlaying(false);
     handleSeek(0);
+  };
+
+  const handleJumpNextChord = () => {
+    const nextIdx = chordEvents.findIndex((ev) => ev.timestampMs > currentMs + 80);
+    if (nextIdx >= 0) {
+      setCursorIndex(nextIdx);
+      handleSeek(chordEvents[nextIdx].timestampMs);
+      previewChordSound(chordEvents[nextIdx].chord);
+    } else if (durationMs > 0) {
+      handleSeek(durationMs);
+    }
   };
 
   const handleResetToBpm = () => {
@@ -541,19 +565,28 @@ export function TapToSyncEditor({
         </div>
       </div>
 
-      {/* Waveform */}
-      <div className="overflow-hidden rounded-xl border border-white/[0.08]">
-        <WaveformCanvas
-          peaks={waveform?.peaks ?? null}
-          durationMs={durationMs}
-          currentTimeMs={currentMs}
-          zoom={zoom}
-          chordEvents={chordEvents}
-          activeEventIndex={playingEventIndex >= 0 ? playingEventIndex : cursorIndex}
-          onSeekMs={handleSeek}
-          height={86}
-        />
-      </div>
+      {/* 3-Track Aligned DAW Timeline (1. MP3 Wave, 2. Draggable Chords, 3. Lyrics) */}
+      <MultiTrackSyncTimeline
+        peaks={waveform?.peaks ?? null}
+        durationMs={durationMs}
+        currentMs={currentMs}
+        zoom={zoom}
+        lines={lines}
+        chordEvents={chordEvents}
+        playingEventIndex={playingEventIndex}
+        cursorIndex={cursorIndex}
+        onSeekMs={handleSeek}
+        onSelectEvent={(idx) => {
+          setCursorIndex(idx);
+          const ev = chordEvents[idx];
+          if (ev) previewChordSound(ev.chord);
+        }}
+        onBeginDragHistory={() => pushHistory(eventsRef.current)}
+        onShiftAllLive={(updated, msg) => {
+          applyEventsUpdate(updated);
+          setLastShiftMsg(msg);
+        }}
+      />
 
       {/* NOTE-TIME HIGHWAY (6-String Fret Lanes + Chord + Lyric Timeline) */}
       <div className="rounded-xl border border-white/[0.09] bg-[#0b0d12] overflow-hidden">
@@ -674,93 +707,155 @@ export function TapToSyncEditor({
         </div>
       </div>
 
-      {/* Transport + Guitar Guide Audio Mixer + Save */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={togglePlay}
-            className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
-          >
-            {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-            {isPlaying ? "หยุด" : "เล่น"}
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSeek(currentMs - 3000)}
-            className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="ถอยหลัง 3 วินาที"
-          >
-            <SkipBack className="h-3.5 w-3.5" />
-            -3s
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSeek(currentMs + 3000)}
-            className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="เดินหน้า 3 วินาที"
-          >
-            +3s
-            <SkipForward className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleReset}
-            className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="กลับไป 00:00"
-          >
-            <RotateCcw className="h-4 w-4" />
-          </button>
+      {/* Tape-Deck Transport Bar + Seek Scrubber + Save */}
+      <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Tape deck controls: |<  <<  Play/Pause  ■  >>  >| */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setCursorIndex(0);
+                handleSeek(0);
+              }}
+              className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+              title="ไปต้นเพลง (|<)"
+            >
+              <SkipBack className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSeek(currentMs - 5000)}
+              className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+              title="ถอยหลัง 5 วินาที (<<)"
+            >
+              <Rewind className="h-3.5 w-3.5" />
+              -5s
+            </button>
+            <button
+              type="button"
+              onClick={togglePlay}
+              className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+            >
+              {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 fill-current" />}
+              {isPlaying ? "หยุดชั่วคราว" : "เล่นเพลง"}
+            </button>
+            <button
+              type="button"
+              onClick={handleStop}
+              className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2 text-zinc-300 hover:border-rose-400/50 hover:text-rose-300 transition-colors"
+              title="หยุดและกลับต้นเพลง (■)"
+            >
+              <Square className="h-4 w-4 fill-current" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSeek(currentMs + 5000)}
+              className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+              title="กรอไปหน้า 5 วินาที (>>)"
+            >
+              +5s
+              <FastForward className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleJumpNextChord}
+              className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+              title="ข้ามไปคอร์ดถัดไป (>|)"
+            >
+              <SkipForward className="h-4 w-4" />
+            </button>
 
-          {/* Guitar Guide Toggle */}
-          <button
-            type="button"
-            onClick={() => {
-              const next = !guideEnabled;
-              setGuideEnabled(next);
-              if (next) {
-                void unlockAudioContext().then(() => preloadGuitarSamples());
-              }
-            }}
-            className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
-              guideEnabled
-                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                : "border-white/10 bg-[#1b1e24] text-zinc-400 hover:text-stone-200"
-            }`}
-            title="เปิด/ปิดเสียงกีต้าร์ไกด์คลอไปกับเพลงจริงเพื่อเช็กความตรงจังหวะ"
-          >
-            <Guitar className="h-3.5 w-3.5" />
-            กีต้าร์ไกด์: {guideEnabled ? "เปิด" : "ปิด"}
-          </button>
+            {/* Playback Speed */}
+            <div className="flex items-center rounded-lg border border-white/10 bg-[#14171d] p-0.5 font-mono text-[11px]">
+              {[0.5, 0.75, 1].map((rate) => (
+                <button
+                  key={rate}
+                  type="button"
+                  onClick={() => setPlaybackRate(rate)}
+                  className={`cursor-pointer rounded-md px-2 py-1 transition-colors ${
+                    playbackRate === rate
+                      ? "bg-amber-500 text-zinc-950 font-semibold"
+                      : "text-zinc-400 hover:text-stone-200"
+                  }`}
+                >
+                  {rate}x
+                </button>
+              ))}
+            </div>
+          </div>
 
-          <button
-            type="button"
-            onClick={handleUndoEdit}
-            className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title={undoStack.length > 0 ? `ย้อนการแก้ไขล่าสุด (${undoStack.length})` : "ย้อนเคอร์เซอร์กลับ 1 คอร์ด"}
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-            ย้อนกลับ{undoStack.length > 0 ? ` (${undoStack.length})` : ""}
-          </button>
-          <button
-            type="button"
-            onClick={handleResetToBpm}
-            className="cursor-pointer rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
-            title="ล้างค่าที่ตั้งไว้ กลับเป็นค่า BPM เริ่มต้น"
-          >
-            ล้าง Sync
-          </button>
+          {/* Right tools: Guide toggle, Undo, Reset, Save */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !guideEnabled;
+                setGuideEnabled(next);
+                if (next) {
+                  void unlockAudioContext().then(() => preloadGuitarSamples());
+                }
+              }}
+              className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                guideEnabled
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                  : "border-white/10 bg-[#1b1e24] text-zinc-400 hover:text-stone-200"
+              }`}
+              title="เปิด/ปิดเสียงกีต้าร์ไกด์คลอไปกับเพลงจริงเพื่อเช็กความตรงจังหวะ"
+            >
+              <Guitar className="h-3.5 w-3.5" />
+              กีต้าร์ไกด์: {guideEnabled ? "เปิด" : "ปิด"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleUndoEdit}
+              className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+              title={undoStack.length > 0 ? `ย้อนการแก้ไขล่าสุด (${undoStack.length})` : "ย้อนเคอร์เซอร์กลับ 1 คอร์ด"}
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              ย้อนกลับ{undoStack.length > 0 ? ` (${undoStack.length})` : ""}
+            </button>
+            <button
+              type="button"
+              onClick={handleResetToBpm}
+              className="cursor-pointer rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
+              title="ล้างค่าที่ตั้งไว้ กลับเป็นค่า BPM เริ่มต้น"
+            >
+              ล้าง Sync
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors disabled:opacity-50"
+            >
+              <Save className="h-4 w-4" />
+              {saving ? "กำลังบันทึก..." : savedNotice ? "บันทึกแล้ว" : "บันทึก Sync"}
+            </button>
+          </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleSave}
-          disabled={saving}
-          className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors disabled:opacity-50"
-        >
-          <Save className="h-4 w-4" />
-          {saving ? "กำลังบันทึก..." : savedNotice ? "บันทึกแล้ว" : "บันทึก Sync"}
-        </button>
+        {/* Full-width Seek Scrubber Bar (like Practice Studio) */}
+        <div className="flex items-center gap-3 pt-0.5">
+          <span className="font-mono text-xs text-amber-400 tabular-nums w-12">
+            {formatMs(currentMs)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(1000, durationMs)}
+            step={100}
+            value={Math.min(currentMs, Math.max(1000, durationMs))}
+            onChange={(e) => handleSeek(parseInt(e.target.value, 10))}
+            className="studio-range flex-1"
+            aria-label="เลื่อนเวลาเพลง"
+          />
+          <span className="font-mono text-xs text-zinc-400 tabular-nums w-12 text-right">
+            {formatMs(durationMs)}
+          </span>
+        </div>
       </div>
 
       {/* Compact Guide & Backing Volume Sliders */}
