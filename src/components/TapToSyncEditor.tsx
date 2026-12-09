@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Play,
   Pause,
@@ -11,14 +11,19 @@ import {
   Hand,
   Undo2,
   Sliders,
+  Crosshair,
+  Clock,
+  SkipBack,
+  SkipForward,
 } from "lucide-react";
-import type { ChordEvent } from "@/types/studio";
+import type { ChordEvent, ParsedLine } from "@/types/studio";
 import { BackingAudioEngine, type WaveformData } from "@/lib/audio/backing-engine";
 import { WaveformCanvas } from "@/components/WaveformCanvas";
 
 interface TapToSyncEditorProps {
   songId: string;
   bpm: number;
+  lines: ParsedLine[];
   chordEvents: ChordEvent[];
   waveform: WaveformData | null;
   backingBlob: Blob | null;
@@ -26,16 +31,20 @@ interface TapToSyncEditorProps {
   onSaveToDb: (events: ChordEvent[]) => Promise<void>;
 }
 
+type ShiftScope = "all" | "from-cursor" | "single";
+
 function formatMs(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const safe = Math.max(0, ms);
+  const totalSec = Math.floor(safe / 1000);
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
-  const tenths = Math.floor((ms % 1000) / 100);
+  const tenths = Math.floor((safe % 1000) / 100);
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${tenths}`;
 }
 
 export function TapToSyncEditor({
   bpm,
+  lines,
   chordEvents,
   waveform,
   backingBlob,
@@ -47,16 +56,111 @@ export function TapToSyncEditor({
   const [currentMs, setCurrentMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
   const [cursorIndex, setCursorIndex] = useState(0);
+  const [shiftScope, setShiftScope] = useState<ShiftScope>("from-cursor");
   const [zoom, setZoom] = useState(1);
   const [vocalCut, setVocalCut] = useState(0);
   const [lowCutHz, setLowCutHz] = useState(200);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [lastShiftMsg, setLastShiftMsg] = useState<string | null>(null);
+
+  const lineRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
   // Fallback virtual timer when no local audio blob is uploaded
   const timerStartRef = useRef<number>(0);
   const timerBaseMsRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
+
+  // Map eventId -> index in chordEvents for O(1) lookups
+  const eventIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    chordEvents.forEach((ev, idx) => map.set(ev.id, idx));
+    return map;
+  }, [chordEvents]);
+
+  // Map eventId -> lyric context snippet (for Tap Pad)
+  const lyricSnippetByEventId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const line of lines) {
+      if (line.isSectionHeader) continue;
+      for (let i = 0; i < line.segments.length; i++) {
+        const seg = line.segments[i];
+        if (!seg.eventId) continue;
+        const own = seg.lyric.trim();
+        const next = line.segments[i + 1]?.lyric?.trim() || "";
+        const combined = own || next;
+        map.set(seg.eventId, combined.slice(0, 32));
+      }
+    }
+    return map;
+  }, [lines]);
+
+  // Which chord event is currently active at `currentMs` (live playback sync check)
+  const playingEventIndex = useMemo(() => {
+    if (chordEvents.length === 0) return -1;
+    let active = -1;
+    for (let i = 0; i < chordEvents.length; i++) {
+      if (chordEvents[i].timestampMs <= currentMs + 40) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }, [chordEvents, currentMs]);
+
+  const playingEvent = playingEventIndex >= 0 ? chordEvents[playingEventIndex] : null;
+  const playingLineIndex = playingEvent ? playingEvent.lineIndex : -1;
+
+  // Find current and next non-header lyric lines for the Live Teleprompter
+  const { currentLyricLine, nextLyricLine, currentSectionLabel } = useMemo(() => {
+    let secLabel = "";
+    let curLine: ParsedLine | null = null;
+    let nextLine: ParsedLine | null = null;
+
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.isSectionHeader && l.sectionLabel) {
+        if (playingLineIndex === -1 || l.lineIndex <= playingLineIndex) {
+          secLabel = l.sectionLabel;
+        }
+      }
+      if (l.lineIndex === playingLineIndex) {
+        curLine = l;
+        for (let j = i + 1; j < lines.length; j++) {
+          if (!lines[j].isSectionHeader) {
+            nextLine = lines[j];
+            break;
+          }
+        }
+        break;
+      }
+    }
+
+    if (!curLine) {
+      const firstPlayable = lines.find((l) => !l.isSectionHeader) ?? null;
+      curLine = firstPlayable;
+      if (firstPlayable) {
+        const idx = lines.indexOf(firstPlayable);
+        nextLine = lines.slice(idx + 1).find((l) => !l.isSectionHeader) ?? null;
+      }
+    }
+
+    return {
+      currentLyricLine: curLine,
+      nextLyricLine: nextLine,
+      currentSectionLabel: secLabel,
+    };
+  }, [lines, playingLineIndex]);
+
+  // Auto-scroll lyric sheet to follow active playing line
+  useEffect(() => {
+    if (!isPlaying || playingLineIndex < 0) return;
+    const el = lineRowRefs.current.get(playingLineIndex);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [isPlaying, playingLineIndex]);
 
   useEffect(() => {
     const engine = new BackingAudioEngine({
@@ -113,7 +217,6 @@ export function TapToSyncEditor({
       return;
     }
 
-    // Virtual timer mode
     if (isPlaying) {
       stopVirtualClock();
       timerBaseMsRef.current = currentMs;
@@ -134,26 +237,80 @@ export function TapToSyncEditor({
   useEffect(() => () => stopVirtualClock(), [stopVirtualClock]);
 
   const handleSeek = (ms: number) => {
-    setCurrentMs(ms);
-    timerBaseMsRef.current = ms;
+    const clamped = Math.max(0, Math.min(durationMs || ms, ms));
+    setCurrentMs(clamped);
+    timerBaseMsRef.current = clamped;
     timerStartRef.current = performance.now();
-    engineRef.current?.seekMs(ms);
+    engineRef.current?.seekMs(clamped);
   };
 
-  const handleStampChord = useCallback(() => {
-    if (chordEvents.length === 0 || cursorIndex >= chordEvents.length) return;
-    const stampMs = Math.round(
+  const getLiveMs = useCallback(() => {
+    return Math.round(
       backingBlob && engineRef.current
         ? engineRef.current.getCurrentTimeMs()
         : currentMs
     );
+  }, [backingBlob, currentMs]);
+
+  const handleStampChord = useCallback(() => {
+    if (chordEvents.length === 0 || cursorIndex >= chordEvents.length) return;
+    const stampMs = getLiveMs();
     const updated = chordEvents.map((ev, idx) =>
       idx === cursorIndex ? { ...ev, timestampMs: stampMs } : ev
     );
     onEventsChange(updated);
-    setCursorIndex((prev) => Math.min(chordEvents.length, prev + 1));
+    setCursorIndex((prev) => Math.min(chordEvents.length - 1, prev + 1));
     setSavedNotice(false);
-  }, [backingBlob, chordEvents, cursorIndex, currentMs, onEventsChange]);
+    setLastShiftMsg(`ประทับเวลา ${chordEvents[cursorIndex].chord} = ${formatMs(stampMs)}`);
+  }, [chordEvents, cursorIndex, getLiveMs, onEventsChange]);
+
+  const handleShiftTime = (deltaMs: number) => {
+    if (chordEvents.length === 0) return;
+    const updated = chordEvents.map((ev, idx) => {
+      const shouldShift =
+        shiftScope === "all" ||
+        (shiftScope === "from-cursor" && idx >= cursorIndex) ||
+        (shiftScope === "single" && idx === cursorIndex);
+      if (!shouldShift) return ev;
+      return {
+        ...ev,
+        timestampMs: Math.max(0, ev.timestampMs + deltaMs),
+      };
+    });
+    onEventsChange(updated);
+    setSavedNotice(false);
+    const sign = deltaMs >= 0 ? "+" : "";
+    const scopeLabel =
+      shiftScope === "all"
+        ? "ทั้งเพลง"
+        : shiftScope === "from-cursor"
+        ? `ตั้งแต่ #${cursorIndex + 1} (${chordEvents[cursorIndex]?.chord ?? ""}) ลงไป`
+        : `เฉพาะ #${cursorIndex + 1} (${chordEvents[cursorIndex]?.chord ?? ""})`;
+    setLastShiftMsg(`เลื่อนเวลา ${sign}${(deltaMs / 1000).toFixed(1)}s (${scopeLabel})`);
+  };
+
+  const handleSnapCursorToNow = (shiftFollowing: boolean) => {
+    const target = chordEvents[cursorIndex];
+    if (!target) return;
+    const nowMs = getLiveMs();
+    const deltaMs = nowMs - target.timestampMs;
+
+    const updated = chordEvents.map((ev, idx) => {
+      if (idx === cursorIndex) return { ...ev, timestampMs: nowMs };
+      if (shiftFollowing && idx > cursorIndex) {
+        return { ...ev, timestampMs: Math.max(0, ev.timestampMs + deltaMs) };
+      }
+      return ev;
+    });
+    onEventsChange(updated);
+    setSavedNotice(false);
+    const sign = deltaMs >= 0 ? "+" : "";
+    setLastShiftMsg(
+      shiftFollowing
+        ? `ดึง ${target.chord} มาตรง ${formatMs(nowMs)} และเลื่อนท่อนหลังตาม (${sign}${(deltaMs / 1000).toFixed(1)}s)`
+        : `ตั้งเวลา ${target.chord} = ${formatMs(nowMs)}`
+    );
+  };
 
   const handleUndo = () => {
     setCursorIndex((prev) => Math.max(0, prev - 1));
@@ -174,15 +331,7 @@ export function TapToSyncEditor({
     setCursorIndex(0);
     handleSeek(0);
     setSavedNotice(false);
-  };
-
-  const handleNudgeAll = (deltaMs: number) => {
-    const nudged = chordEvents.map((ev) => ({
-      ...ev,
-      timestampMs: Math.max(0, ev.timestampMs + deltaMs),
-    }));
-    onEventsChange(nudged);
-    setSavedNotice(false);
+    setLastShiftMsg(`รีเซ็ตเวลาเป็นค่า BPM (${bpm}) แล้ว`);
   };
 
   // Spacebar shortcut to tap-sync while focused on editor
@@ -193,7 +342,8 @@ export function TapToSyncEditor({
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT")
+          target.tagName === "SELECT" ||
+          target.tagName === "BUTTON")
       ) {
         return;
       }
@@ -211,31 +361,32 @@ export function TapToSyncEditor({
     try {
       await onSaveToDb(chordEvents);
       setSavedNotice(true);
+      setLastShiftMsg("บันทึกเวลา Sync เรียบร้อย");
     } finally {
       setSaving(false);
     }
   };
 
-  const activeChord = chordEvents[cursorIndex];
-  const nextChord = chordEvents[cursorIndex + 1];
+  const selectedEvent = chordEvents[cursorIndex] ?? null;
+  const nextEvent = chordEvents[cursorIndex + 1] ?? null;
+  const selectedSnippet = selectedEvent
+    ? lyricSnippetByEventId.get(selectedEvent.id) || ""
+    : "";
 
   return (
-    <div className="studio-surface rounded-2xl p-4 sm:p-5 space-y-4">
+    <div className="studio-surface rounded-2xl p-3.5 sm:p-5 space-y-4">
+      {/* Header + Timecode + Zoom */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold text-stone-100">
-            Waveform &amp; Tap-to-Sync
+            ซิงก์คอร์ดและเนื้อเพลงให้ตรงเสียงร้อง
           </h3>
           <p className="text-xs text-zinc-400">
-            กดเล่นแล้วกด{" "}
-            <kbd className="rounded bg-[#1b1e24] border border-white/10 px-1.5 py-0.5 font-mono text-amber-300">
-              Spacebar
-            </kbd>{" "}
-            หรือปุ่ม Tap ด้านล่างเพื่อประทับเวลาคอร์ดทีละตัว
+            กดเล่นเพื่อดูเนื้อเพลงที่กำลังวิ่ง ถ้าเนื้อร้องมาก่อนหรือมาช้ากว่าเสียงจริง ให้คลิกเลือกบรรทัดแล้วกดปุ่มเลื่อนเวลา +- หรือปุ่มดึงให้ตรงเวลาปัจจุบัน
           </p>
         </div>
 
-        <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
+        <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
           <span className="rounded-lg border border-white/10 bg-[#0e1013] px-2.5 py-1.5 text-amber-400">
             {formatMs(currentMs)} / {formatMs(durationMs)}
           </span>
@@ -259,6 +410,7 @@ export function TapToSyncEditor({
         </div>
       </div>
 
+      {/* Waveform */}
       <div className="overflow-hidden rounded-xl border border-white/[0.08]">
         <WaveformCanvas
           peaks={waveform?.peaks ?? null}
@@ -266,13 +418,371 @@ export function TapToSyncEditor({
           currentTimeMs={currentMs}
           zoom={zoom}
           chordEvents={chordEvents}
-          activeEventIndex={cursorIndex}
+          activeEventIndex={playingEventIndex >= 0 ? playingEventIndex : cursorIndex}
           onSeekMs={handleSeek}
-          height={110}
+          height={96}
         />
       </div>
 
-      {/* Real-time AudioWorklet Phase Cancellation preview */}
+      {/* Live Now-Playing Lyric Teleprompter */}
+      <div className="rounded-xl border border-emerald-500/25 bg-[#0c1110] px-4 py-3 space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span className="inline-flex items-center gap-1.5 font-mono uppercase tracking-wider text-emerald-400">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                isPlaying ? "bg-emerald-400 animate-pulse" : "bg-zinc-500"
+              }`}
+            />
+            กำลังแสดงตามเวลาเพลง {formatMs(currentMs)}
+            {currentSectionLabel ? ` · [${currentSectionLabel}]` : ""}
+          </span>
+          {playingEvent && (
+            <span className="font-mono text-zinc-400">
+              คอร์ดปัจจุบัน:{" "}
+              <strong className="text-amber-400">{playingEvent.chord}</strong>{" "}
+              ({formatMs(playingEvent.timestampMs)})
+            </span>
+          )}
+        </div>
+
+        {/* Active lyric line */}
+        {currentLyricLine ? (
+          <div className="flex flex-wrap items-end gap-x-1.5 gap-y-1 pt-0.5">
+            {currentLyricLine.segments.map((seg) => {
+              const evIdx = seg.eventId ? eventIndexById.get(seg.eventId) ?? -1 : -1;
+              const isNow = evIdx !== -1 && evIdx === playingEventIndex;
+              return (
+                <span
+                  key={`${currentLyricLine.lineIndex}-${seg.segmentIndex}`}
+                  className="inline-flex flex-col"
+                >
+                  {seg.chord && (
+                    <span
+                      className={`font-mono text-xs font-bold leading-tight ${
+                        isNow ? "text-emerald-300" : "text-amber-400/80"
+                      }`}
+                    >
+                      {seg.chord}
+                    </span>
+                  )}
+                  <span
+                    className={`text-sm sm:text-base whitespace-pre ${
+                      isNow
+                        ? "text-white font-semibold underline decoration-emerald-400/70 underline-offset-4"
+                        : "text-stone-200"
+                    }`}
+                  >
+                    {seg.lyric || " "}
+                  </span>
+                </span>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="text-xs text-zinc-500">ยังไม่มีเนื้อเพลงและคอร์ด</div>
+        )}
+
+        {/* Next lyric line preview */}
+        {nextLyricLine && (
+          <div className="truncate text-xs text-zinc-500 pt-0.5">
+            ถัดไป:{" "}
+            {nextLyricLine.segments
+              .map((s) => `${s.chord ? `[${s.chord}]` : ""}${s.lyric}`)
+              .join("")}
+          </div>
+        )}
+      </div>
+
+      {/* Transport + Quick Seek + Save */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={togglePlay}
+            className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+          >
+            {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+            {isPlaying ? "หยุด" : "เล่น"}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSeek(currentMs - 3000)}
+            className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+            title="ถอยหลัง 3 วินาที"
+          >
+            <SkipBack className="h-3.5 w-3.5" />
+            -3s
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSeek(currentMs + 3000)}
+            className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e24] px-2.5 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+            title="เดินหน้า 3 วินาที"
+          >
+            +3s
+            <SkipForward className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleReset}
+            className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+            title="กลับไป 00:00"
+          >
+            <RotateCcw className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleUndo}
+            className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+            title="ย้อนเคอร์เซอร์กลับ 1 คอร์ด"
+          >
+            <Undo2 className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleResetToBpm}
+            className="cursor-pointer rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
+            title="ล้างค่าที่ตั้งไว้ กลับเป็นค่า BPM เริ่มต้น"
+          >
+            ล้าง Sync
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {lastShiftMsg && (
+            <span className="hidden md:inline text-xs text-amber-300">
+              {lastShiftMsg}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={saving}
+            className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors disabled:opacity-50"
+          >
+            <Save className="h-4 w-4" />
+            {saving ? "กำลังบันทึก..." : savedNotice ? "บันทึกแล้ว" : "บันทึก Sync"}
+          </button>
+        </div>
+      </div>
+
+      {/* Time Shift +- Panel + Snap-to-Now */}
+      <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-stone-200">
+            <Clock className="h-3.5 w-3.5 text-amber-400" />
+            <span>ขยับเวลาคอร์ด (+ ช้าลง / - เร็วขึ้น)</span>
+          </div>
+
+          <div className="flex items-center rounded-lg border border-white/10 bg-[#14171d] p-0.5 text-[11px]">
+            {(
+              [
+                { id: "all", label: "ทั้งเพลง" },
+                { id: "from-cursor", label: "ตั้งแต่จุดที่เลือกลงไป" },
+                { id: "single", label: "เฉพาะคอร์ดนี้" },
+              ] as Array<{ id: ShiftScope; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setShiftScope(opt.id)}
+                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  shiftScope === opt.id
+                    ? "bg-amber-500 text-zinc-950 font-semibold"
+                    : "text-zinc-400 hover:text-stone-200"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { label: "-2.0s", ms: -2000 },
+            { label: "-0.5s", ms: -500 },
+            { label: "-0.1s", ms: -100 },
+            { label: "+0.1s", ms: 100 },
+            { label: "+0.5s", ms: 500 },
+            { label: "+2.0s", ms: 2000 },
+          ].map((btn) => (
+            <button
+              key={btn.label}
+              type="button"
+              onClick={() => handleShiftTime(btn.ms)}
+              className={`cursor-pointer rounded-lg border px-2.5 py-1.5 font-mono text-xs font-medium transition-colors tabular-nums ${
+                btn.ms < 0
+                  ? "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                  : "border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+              }`}
+            >
+              {btn.label}
+            </button>
+          ))}
+
+          {selectedEvent && (
+            <button
+              type="button"
+              onClick={() => handleSnapCursorToNow(true)}
+              className="cursor-pointer ml-auto inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
+              title="เมื่อได้ยินเสียงร้องถึงท่อนที่เลือก ให้กดปุ่มนี้เพื่อดึงคอร์ดนี้และท่อนหลังทั้งหมดให้ตรงกับเวลาเพลงตอนนี้ทันที"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              ดึง #{cursorIndex + 1} ({selectedEvent.chord}) มาตรง {formatMs(currentMs)} + เลื่อนท่อนหลังตาม
+            </button>
+          )}
+        </div>
+
+        {/* Tap-to-Sync Pad with Lyric Context */}
+        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.06]">
+          <button
+            type="button"
+            onClick={handleStampChord}
+            disabled={!selectedEvent}
+            className="cursor-pointer flex-1 min-w-[240px] flex items-center justify-center gap-3 rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-2.5 text-left transition-all active:scale-[0.99] hover:bg-amber-500/20 disabled:opacity-40"
+          >
+            <Hand className="h-5 w-5 text-amber-400 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                เคาะ Tap / Spacebar ({Math.min(cursorIndex + 1, chordEvents.length)} /{" "}
+                {chordEvents.length})
+              </div>
+              <div className="truncate text-sm font-bold text-amber-300">
+                {selectedEvent ? (
+                  <>
+                    <span className="font-mono">{selectedEvent.chord}</span>
+                    {selectedSnippet && (
+                      <span className="ml-2 font-sans font-normal text-stone-200">
+                        “{selectedSnippet}”
+                      </span>
+                    )}
+                    {nextEvent && (
+                      <span className="ml-2 font-mono text-xs font-normal text-zinc-400">
+                        → {nextEvent.chord}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  "ประทับเวลาครบทุกคอร์ดแล้ว"
+                )}
+              </div>
+            </div>
+          </button>
+
+          {lastShiftMsg && (
+            <div className="w-full md:hidden text-xs text-amber-300">{lastShiftMsg}</div>
+          )}
+        </div>
+      </div>
+
+      {/* Interactive Lyric + Chord Sheet Timeline */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-zinc-300">
+            เนื้อเพลงพร้อมเวลาเปลี่ยนคอร์ด (คลิกที่คอร์ดเพื่อเลือกจุดและกระโดดไปฟัง)
+          </span>
+          <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-emerald-400" /> กำลังเล่นตอนนี้
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-amber-400" /> จุดที่เลือกไว้ขยับเวลา
+            </span>
+          </div>
+        </div>
+
+        <div className="max-h-[380px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#0b0d11] p-3.5 sm:p-4 space-y-2.5">
+          {lines.map((line) => {
+            if (line.isSectionHeader) {
+              return (
+                <div
+                  key={line.lineIndex}
+                  className="pt-2 first:pt-0 font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-500"
+                >
+                  [{line.sectionLabel}]
+                </div>
+              );
+            }
+
+            const isPlayingLine = line.lineIndex === playingLineIndex;
+            const hasSelectedEvent = line.segments.some(
+              (s) => s.eventId && eventIndexById.get(s.eventId) === cursorIndex
+            );
+
+            return (
+              <div
+                key={line.lineIndex}
+                ref={(el) => {
+                  if (el) lineRowRefs.current.set(line.lineIndex, el);
+                  else lineRowRefs.current.delete(line.lineIndex);
+                }}
+                className={`rounded-lg px-2.5 py-2 transition-colors ${
+                  isPlayingLine
+                    ? "bg-emerald-500/10 ring-1 ring-emerald-500/35"
+                    : hasSelectedEvent
+                    ? "bg-amber-500/[0.07] ring-1 ring-amber-500/30"
+                    : "hover:bg-white/[0.03]"
+                }`}
+              >
+                <div className="flex flex-wrap items-end gap-x-1 gap-y-1.5 leading-snug">
+                  {line.segments.map((seg) => {
+                    const evIdx = seg.eventId
+                      ? eventIndexById.get(seg.eventId) ?? -1
+                      : -1;
+                    const ev = evIdx >= 0 ? chordEvents[evIdx] : null;
+                    const isCursor = evIdx === cursorIndex;
+                    const isPlayingEv = evIdx !== -1 && evIdx === playingEventIndex;
+
+                    return (
+                      <span
+                        key={`${line.lineIndex}-${seg.segmentIndex}`}
+                        className="inline-flex flex-col items-start"
+                      >
+                        {seg.chord && ev && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCursorIndex(evIdx);
+                              handleSeek(ev.timestampMs);
+                            }}
+                            className={`cursor-pointer mb-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] border transition-colors tabular-nums ${
+                              isPlayingEv
+                                ? "border-emerald-400 bg-emerald-500/25 text-emerald-200 font-bold"
+                                : isCursor
+                                ? "border-amber-400 bg-amber-500/25 text-amber-200 font-bold"
+                                : "border-white/10 bg-[#161920] text-amber-400/90 hover:border-amber-400/60"
+                            }`}
+                            title={`คลิกเพื่อเลือก #${evIdx + 1} (${ev.chord}) และข้ามไปฟังที่ ${formatMs(ev.timestampMs)}`}
+                          >
+                            <span>{ev.chord}</span>
+                            <span className="text-[10px] opacity-75">
+                              {formatMs(ev.timestampMs)}
+                            </span>
+                          </button>
+                        )}
+                        <span
+                          className={`text-sm whitespace-pre ${
+                            isPlayingEv
+                              ? "text-white font-semibold"
+                              : isPlayingLine
+                              ? "text-stone-100"
+                              : "text-zinc-300"
+                          }`}
+                        >
+                          {seg.lyric || " "}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Real-time AudioWorklet Phase Cancellation preview (compact at bottom) */}
       {backingBlob && (
         <div className="flex flex-wrap items-center gap-4 rounded-xl border border-white/[0.07] bg-[#0e1013] px-3.5 py-2.5 text-xs">
           <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
@@ -311,115 +821,6 @@ export function TapToSyncEditor({
           </label>
         </div>
       )}
-
-      {/* Transport + Tap Pad */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[auto_1fr_auto] items-center">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={togglePlay}
-            className="cursor-pointer flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
-          >
-            {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-            {isPlaying ? "หยุด" : "เล่น"}
-          </button>
-          <button
-            type="button"
-            onClick={handleUndo}
-            className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2.5 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="ย้อนกลับ 1 คอร์ด"
-          >
-            <Undo2 className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={handleReset}
-            className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-2.5 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="กลับไป 00:00"
-          >
-            <RotateCcw className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => handleNudgeAll(-100)}
-            className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] px-2 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="เลื่อนคอร์ดทั้งหมดเร็วขึ้น 100ms"
-          >
-            -0.1s
-          </button>
-          <button
-            type="button"
-            onClick={() => handleNudgeAll(100)}
-            className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] px-2 py-2 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="เลื่อนคอร์ดทั้งหมดช้าลง 100ms"
-          >
-            +0.1s
-          </button>
-          <button
-            type="button"
-            onClick={handleResetToBpm}
-            className="cursor-pointer rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
-            title="ล้างค่าที่เคาะไว้ กลับเป็นค่า BPM เริ่มต้น"
-          >
-            ล้าง Sync
-          </button>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleStampChord}
-          disabled={!activeChord}
-          className="cursor-pointer flex items-center justify-center gap-3 rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-center transition-all active:scale-[0.99] hover:bg-amber-500/20 disabled:opacity-40"
-        >
-          <Hand className="h-5 w-5 text-amber-400" />
-          <div className="text-left">
-            <div className="text-xs text-zinc-400 font-mono tabular-nums">
-              กด Tap / Spacebar ({Math.min(cursorIndex + 1, chordEvents.length)} / {chordEvents.length})
-            </div>
-            <div className="text-base font-bold text-amber-400 font-mono">
-              {activeChord ? `คอร์ดถัดไป: ${activeChord.chord}` : "ประทับเวลาครบทุกคอร์ดแล้ว"}
-              {nextChord && (
-                <span className="ml-2 text-xs font-normal text-zinc-400">
-                  → {nextChord.chord}
-                </span>
-              )}
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={handleSave}
-          disabled={saving}
-          className="cursor-pointer flex items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors disabled:opacity-50"
-        >
-          <Save className="h-4 w-4" />
-          {saving ? "กำลังบันทึก..." : savedNotice ? "บันทึกแล้ว" : "บันทึก Sync"}
-        </button>
-      </div>
-
-      {/* Scrollable chord event chips */}
-      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
-        {chordEvents.map((ev, idx) => (
-          <button
-            key={ev.id}
-            type="button"
-            onClick={() => {
-              setCursorIndex(idx);
-              handleSeek(ev.timestampMs);
-            }}
-            className={`cursor-pointer rounded-md px-2 py-1 font-mono text-xs border transition-colors tabular-nums ${
-              idx === cursorIndex
-                ? "border-amber-500 bg-amber-500/20 text-amber-300 font-bold"
-                : idx < cursorIndex
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                : "border-white/[0.08] bg-[#0e1013] text-zinc-400 hover:text-stone-200"
-            }`}
-          >
-            {ev.chord} <span className="opacity-65">{formatMs(ev.timestampMs)}</span>
-          </button>
-        ))}
-      </div>
     </div>
   );
 }

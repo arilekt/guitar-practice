@@ -1105,6 +1105,7 @@ export function SongManagerClient() {
                   <TapToSyncEditor
                     songId={selectedSong.id}
                     bpm={bpm}
+                    lines={parsed.lines}
                     chordEvents={parsed.chordEvents}
                     waveform={waveform}
                     backingBlob={backingBlob}
