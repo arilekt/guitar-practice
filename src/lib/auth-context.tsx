@@ -2,6 +2,8 @@
 
 import React, { createContext, useContext, useEffect, useState } from "react";
 import {
+  browserPopupRedirectResolver,
+  getRedirectResult,
   onAuthStateChanged,
   signInWithPopup,
   signInWithRedirect,
@@ -44,6 +46,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
       return;
     }
+    // Complete any pending mobile redirect sign-in
+    void getRedirectResult(auth, browserPopupRedirectResolver).catch((err) => {
+      console.error("Redirect sign-in result error:", err);
+    });
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setLoading(false);
@@ -59,7 +65,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
     } catch (err: unknown) {
       const code =
         typeof err === "object" && err !== null && "code" in err
@@ -69,7 +75,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         code === "auth/popup-blocked" ||
         code === "auth/operation-not-supported-in-this-environment"
       ) {
-        await signInWithRedirect(auth, googleProvider);
+        await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
         return;
       }
       if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {

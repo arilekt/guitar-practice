@@ -16,6 +16,7 @@ import {
 import type { RecordingTake } from "@/types/studio";
 import {
   LiveInputEngine,
+  PitchStabilizer,
   type InputMeterState,
   type TunerReading,
 } from "@/lib/audio/live-input-engine";
@@ -70,6 +71,7 @@ export function LiveInputMixerPanel({
   const [latencyOffsetMs, setLatencyOffsetMs] = useState(0);
   const [activeMicLabel, setActiveMicLabel] = useState("");
   const lastWorkletMeterAtRef = useRef<number>(0);
+  const tunerStabilizerRef = useRef<PitchStabilizer>(new PitchStabilizer());
 
   // Post-Take Self-Evaluation
   const [takes, setTakes] = useState<RecordingTake[]>([]);
@@ -110,20 +112,21 @@ export function LiveInputMixerPanel({
   // Chromatic tuner + fallback meter polling when armed
   useEffect(() => {
     if (!armed) {
+      tunerStabilizerRef.current.reset();
       setTuner(null);
       return;
     }
     const id = setInterval(() => {
       const eng = engineRef.current;
       if (!eng) return;
-      const reading = eng.readTuner();
-      setTuner(reading);
+      const raw = eng.readTuner();
+      setTuner(tunerStabilizerRef.current.update(raw));
       // Fallback meter via AnalyserNode if AudioWorklet didn't emit on iOS Safari
       if (performance.now() - lastWorkletMeterAtRef.current > 300) {
         const fb = eng.readAnalyserMeter();
         if (fb) setMeter(fb);
       }
-    }, 90);
+    }, 65);
     return () => clearInterval(id);
   }, [armed]);
 
@@ -164,6 +167,36 @@ export function LiveInputMixerPanel({
       cancelled = true;
     };
   }, [selectedTake]);
+
+  const handleTogglePassthrough = async () => {
+    setError(null);
+    const engine = engineRef.current;
+    if (!engine) return;
+
+    if (monitorVol > 0 && armed) {
+      setMonitorVol(0);
+      engine.setMonitorVolume(0);
+      return;
+    }
+
+    try {
+      if (!armed) {
+        await engine.arm();
+        engine.setInputGain(inputGain);
+        engine.setNoiseGate(gateEnabled, gateThresholdDb);
+        engine.setReverbMix(reverbMix);
+        setActiveMicLabel(engine.getActiveMicLabel());
+        setArmed(true);
+      }
+      const nextVol = monitorVol > 0 ? monitorVol : 0.85;
+      setMonitorVol(nextVol);
+      engine.setMonitorVolume(nextVol);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "ไม่สามารถเปิด Passthrough ได้"
+      );
+    }
+  };
 
   const handleToggleArm = async () => {
     setError(null);
@@ -319,7 +352,21 @@ export function LiveInputMixerPanel({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleTogglePassthrough()}
+            className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors border ${
+              armed && monitorVol > 0
+                ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                : "border-white/10 bg-[#1b1e24] text-stone-200 hover:border-amber-400/50"
+            }`}
+            title="เปิดเสียงกีตาร์สด (Passthrough) ให้ได้ยินพร้อมกับเพลงที่เล่นอยู่"
+          >
+            <Headphones className="h-3.5 w-3.5" />
+            Passthrough: {armed && monitorVol > 0 ? "เปิด" : "ปิด"}
+          </button>
+
           <button
             type="button"
             onClick={() => void handleToggleArm()}

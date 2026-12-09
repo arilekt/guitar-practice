@@ -2,7 +2,11 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { Mic, MicOff, Volume2, CheckCircle2, Radio } from "lucide-react";
-import { detectPitch, type TunerReading } from "@/lib/audio/live-input-engine";
+import {
+  detectPitch,
+  PitchStabilizer,
+  type TunerReading,
+} from "@/lib/audio/live-input-engine";
 import { playGuitarString, unlockAudioContext } from "@/lib/audio/strum-synth";
 
 interface GuitarStringTarget {
@@ -56,6 +60,7 @@ export function GuitarTunerPanel() {
   const silentGainRef = useRef<GainNode | null>(null);
   const bufRef = useRef<Float32Array<ArrayBuffer> | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stabilizerRef = useRef<PitchStabilizer>(new PitchStabilizer());
 
   const stopListening = () => {
     if (timerRef.current) {
@@ -70,6 +75,7 @@ export function GuitarTunerPanel() {
     silentGainRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    stabilizerRef.current.reset();
     setListening(false);
     setReading(null);
     setMicLevel(0);
@@ -129,9 +135,10 @@ export function GuitarTunerPanel() {
           if (a > peak) peak = a;
         }
         setMicLevel(Math.min(100, Math.round(peak * 220)));
-        const pitch = detectPitch(bufRef.current, ctx.sampleRate);
-        setReading(pitch);
-      }, 85);
+        const rawPitch = detectPitch(bufRef.current, ctx.sampleRate);
+        const stablePitch = stabilizerRef.current.update(rawPitch);
+        setReading(stablePitch);
+      }, 65);
     } catch (err) {
       setError(err instanceof Error ? err.message : "เปิดไมค์ไม่สำเร็จ");
     }

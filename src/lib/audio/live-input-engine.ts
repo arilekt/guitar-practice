@@ -24,48 +24,94 @@ export interface DualRecordingResult {
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 /**
- * Autocorrelation pitch detector tuned for guitar & voice (65Hz .. 1100Hz).
+ * YIN (Cumulative Mean Normalized Difference Function) pitch detector
+ * with parabolic interpolation — immune to octave jumping and integer lag jitter.
+ * Tuned for electric & acoustic guitar (65Hz .. 1100Hz).
  */
 export function detectPitch(
   buf: Float32Array,
   sampleRate: number
 ): TunerReading | null {
-  let rms = 0;
-  for (let i = 0; i < buf.length; i++) {
-    rms += buf[i] * buf[i];
+  const n = buf.length;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += buf[i];
+  mean /= n;
+
+  let sumSq = 0;
+  for (let i = 0; i < n; i++) {
+    const v = buf[i] - mean;
+    sumSq += v * v;
   }
-  rms = Math.sqrt(rms / buf.length);
-  if (rms < 0.003) return null;
+  const rms = Math.sqrt(sumSq / n);
+  if (rms < 0.004) return null;
 
-  const minLag = Math.floor(sampleRate / 1100);
-  const maxLag = Math.min(buf.length - 1, Math.floor(sampleRate / 65));
+  const half = Math.floor(n / 2);
+  const minTau = Math.max(2, Math.floor(sampleRate / 1100));
+  const maxTau = Math.min(half - 2, Math.floor(sampleRate / 65));
+  if (maxTau <= minTau) return null;
 
-  let bestLag = -1;
-  let bestCorr = 0;
-
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    let corr = 0;
-    let normA = 0;
-    let normB = 0;
-    const len = buf.length - lag;
-    for (let i = 0; i < len; i++) {
-      const a = buf[i];
-      const b = buf[i + lag];
-      corr += a * b;
-      normA += a * a;
-      normB += b * b;
+  const diff = new Float32Array(maxTau + 2);
+  for (let tau = 1; tau <= maxTau + 1; tau++) {
+    let sum = 0;
+    for (let i = 0; i < half; i++) {
+      const d = buf[i] - buf[i + tau];
+      sum += d * d;
     }
-    const denom = Math.sqrt(normA * normB);
-    const normalized = denom > 0 ? corr / denom : 0;
-    if (normalized > bestCorr) {
-      bestCorr = normalized;
-      bestLag = lag;
-    }
+    diff[tau] = sum;
   }
 
-  if (bestCorr < 0.55 || bestLag <= 0) return null;
+  // Cumulative mean normalized difference function (CMNDF)
+  const cmndf = new Float32Array(maxTau + 2);
+  cmndf[0] = 1;
+  let runningSum = 0;
+  for (let tau = 1; tau <= maxTau + 1; tau++) {
+    runningSum += diff[tau];
+    cmndf[tau] = runningSum > 0 ? (diff[tau] * tau) / runningSum : 1;
+  }
 
-  const frequency = sampleRate / bestLag;
+  // Find first local minimum below YIN threshold (prevents octave/harmonic jumps!)
+  const YIN_THRESHOLD = 0.16;
+  let bestTau = -1;
+  for (let tau = minTau; tau <= maxTau; tau++) {
+    if (cmndf[tau] < YIN_THRESHOLD) {
+      while (tau + 1 <= maxTau && cmndf[tau + 1] < cmndf[tau]) {
+        tau++;
+      }
+      bestTau = tau;
+      break;
+    }
+  }
+
+  // Fallback to global minimum only if strongly periodic
+  if (bestTau === -1) {
+    let minVal = 1;
+    for (let tau = minTau; tau <= maxTau; tau++) {
+      if (cmndf[tau] < minVal) {
+        minVal = cmndf[tau];
+        bestTau = tau;
+      }
+    }
+    if (minVal > 0.25 || bestTau <= 0) return null;
+  }
+
+  // Parabolic interpolation around bestTau for sub-cent precision
+  let betterTau = bestTau;
+  if (bestTau > 1 && bestTau < maxTau) {
+    const s0 = cmndf[bestTau - 1];
+    const s1 = cmndf[bestTau];
+    const s2 = cmndf[bestTau + 1];
+    const denom = 2 * (2 * s1 - s2 - s0);
+    if (Math.abs(denom) > 1e-9) {
+      const delta = (s2 - s0) / denom;
+      if (Math.abs(delta) < 1) {
+        betterTau = bestTau + delta;
+      }
+    }
+  }
+
+  const frequency = sampleRate / betterTau;
+  if (!Number.isFinite(frequency) || frequency < 65 || frequency > 1100) return null;
+
   const midiFloat = 12 * Math.log2(frequency / 440) + 69;
   const midiNearest = Math.round(midiFloat);
   const cents = Math.round((midiFloat - midiNearest) * 100);
@@ -73,6 +119,64 @@ export function detectPitch(
   const octave = Math.floor(midiNearest / 12) - 1;
 
   return { frequency, note, octave, cents };
+}
+
+/**
+ * Median + EMA frequency stabilizer with 450ms hold so tuner needles glide smoothly
+ * and never flicker to "--" between plucked frames.
+ */
+export class PitchStabilizer {
+  private window: number[] = [];
+  private smoothedFreq: number | null = null;
+  private lastValidAt = 0;
+
+  reset(): void {
+    this.window = [];
+    this.smoothedFreq = null;
+    this.lastValidAt = 0;
+  }
+
+  update(raw: TunerReading | null, nowMs = performance.now()): TunerReading | null {
+    if (!raw) {
+      if (this.smoothedFreq !== null && nowMs - this.lastValidAt < 450) {
+        return this.buildReading(this.smoothedFreq);
+      }
+      this.window = [];
+      this.smoothedFreq = null;
+      return null;
+    }
+
+    // If pitch jumped by more than ~1.5 semitones (user plucked a different string), reset filter
+    if (
+      this.smoothedFreq !== null &&
+      Math.abs(12 * Math.log2(raw.frequency / this.smoothedFreq)) > 1.5
+    ) {
+      this.window = [raw.frequency];
+      this.smoothedFreq = raw.frequency;
+      this.lastValidAt = nowMs;
+      return this.buildReading(raw.frequency);
+    }
+
+    this.window.push(raw.frequency);
+    if (this.window.length > 5) this.window.shift();
+
+    const sorted = [...this.window].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    this.smoothedFreq =
+      this.smoothedFreq === null ? median : this.smoothedFreq * 0.65 + median * 0.35;
+    this.lastValidAt = nowMs;
+
+    return this.buildReading(this.smoothedFreq);
+  }
+
+  private buildReading(frequency: number): TunerReading {
+    const midiFloat = 12 * Math.log2(frequency / 440) + 69;
+    const midiNearest = Math.round(midiFloat);
+    const cents = Math.round((midiFloat - midiNearest) * 100);
+    const note = NOTE_NAMES[((midiNearest % 12) + 12) % 12];
+    const octave = Math.floor(midiNearest / 12) - 1;
+    return { frequency, note, octave, cents };
+  }
 }
 
 function createLightReverbImpulse(ctx: AudioContext, seconds = 1.1): AudioBuffer {
