@@ -1,8 +1,10 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { GripHorizontal, MoveHorizontal } from "lucide-react";
+import { Magnet, MoveHorizontal, Wand2 } from "lucide-react";
 import type { ChordEvent, ParsedLine } from "@/types/studio";
+
+export type DragAffectMode = "ripple" | "single" | "all";
 
 interface MultiTrackSyncTimelineProps {
   peaks: Float32Array | null;
@@ -13,6 +15,8 @@ interface MultiTrackSyncTimelineProps {
   chordEvents: ChordEvent[];
   playingEventIndex: number;
   cursorIndex: number;
+  dragAffectMode: DragAffectMode;
+  onDragAffectModeChange: (mode: DragAffectMode) => void;
   onSeekMs: (ms: number) => void;
   onSelectEvent: (index: number) => void;
   onBeginDragHistory: () => void;
@@ -41,8 +45,32 @@ interface LyricBlock {
   startMs: number;
   endMs: number;
   text: string;
+  eventIndices: number[];
   firstEventIndex: number;
 }
+
+type ActiveDrag =
+  | { kind: "none" }
+  | {
+      kind: "move-events";
+      targetIndices: number[];
+      anchorMs: number;
+      label: string;
+      startX: number;
+      moved: boolean;
+      clickEventIndex: number;
+      clickSeekMs: number;
+      baseEvents: ChordEvent[];
+      pxPerMs: number;
+    }
+  | {
+      kind: "stretch";
+      startX: number;
+      baseEvents: ChordEvent[];
+      minMs: number;
+      maxMs: number;
+      pxPerMs: number;
+    };
 
 export function MultiTrackSyncTimeline({
   peaks,
@@ -53,6 +81,8 @@ export function MultiTrackSyncTimeline({
   chordEvents,
   playingEventIndex,
   cursorIndex,
+  dragAffectMode,
+  onDragAffectModeChange,
   onSeekMs,
   onSelectEvent,
   onBeginDragHistory,
@@ -62,14 +92,9 @@ export function MultiTrackSyncTimeline({
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const trackAreaRef = useRef<HTMLDivElement | null>(null);
 
-  const [dragMode, setDragMode] = useState<"none" | "move" | "stretch">("none");
-  const dragOriginRef = useRef<{
-    startX: number;
-    baseEvents: ChordEvent[];
-    minMs: number;
-    maxMs: number;
-    pxPerMs: number;
-  } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [snappedToPlayhead, setSnappedToPlayhead] = useState(false);
+  const dragRef = useRef<ActiveDrag>({ kind: "none" });
 
   // Compute span of chord track vs master MP3 duration
   const { minChordMs, maxChordMs, totalAxisMs } = useMemo(() => {
@@ -116,6 +141,7 @@ export function MultiTrackSyncTimeline({
         startMs,
         endMs: startMs + 4000,
         text: text || chordSummary,
+        eventIndices: lineEvents.map((x) => x.idx),
         firstEventIndex: lineEvents[0].idx,
       });
     }
@@ -154,11 +180,9 @@ export function MultiTrackSyncTimeline({
     const mp3Width =
       totalAxisMs > 0 && durationMs > 0 ? (durationMs / totalAxisMs) * w : w;
 
-    // Subtle MP3 track background span
     ctx.fillStyle = "rgba(245, 158, 11, 0.08)";
     ctx.fillRect(0, 0, mp3Width, h);
 
-    // Center line
     ctx.strokeStyle = "rgba(255,255,255,0.08)";
     ctx.beginPath();
     ctx.moveTo(0, h / 2);
@@ -183,51 +207,81 @@ export function MultiTrackSyncTimeline({
     }
   }, [peaks, durationMs, totalAxisMs, zoom]);
 
-  // Pointer drag handlers for moving or stretching Track 2/3
+  // Global pointer move/up for dragging individual chords, lyric blocks, or stretch handle
   useEffect(() => {
-    if (dragMode === "none") return;
+    if (!isDragging) return;
 
     const onMove = (e: PointerEvent) => {
-      const origin = dragOriginRef.current;
-      if (!origin) return;
-      const dx = e.clientX - origin.startX;
-      const deltaMs = dx / origin.pxPerMs;
+      const active = dragRef.current;
+      if (active.kind === "none") return;
 
-      if (dragMode === "move") {
-        // Clamp shift so minimum chord never goes below 0 (preserves relative spacing!)
-        const safeDelta = Math.max(-origin.minMs, deltaMs);
-        const updated = origin.baseEvents.map((ev) => ({
-          ...ev,
-          timestampMs: Math.max(0, Math.round(ev.timestampMs + safeDelta)),
-        }));
-        const sign = safeDelta >= 0 ? "+" : "";
+      const dx = e.clientX - active.startX;
+
+      if (active.kind === "move-events") {
+        if (!active.moved && Math.abs(dx) < 4) return;
+        if (!active.moved) {
+          active.moved = true;
+          onBeginDragHistory();
+        }
+
+        let deltaMs = dx / active.pxPerMs;
+
+        // Magnetic Snap-to-Playhead (within 10px of yellow playhead line!)
+        const projectedAnchorMs = active.anchorMs + deltaMs;
+        const distPx = Math.abs((projectedAnchorMs - currentMs) * active.pxPerMs);
+        let didSnap = false;
+        if (distPx <= 10) {
+          deltaMs = currentMs - active.anchorMs;
+          didSnap = true;
+        }
+        setSnappedToPlayhead(didSnap);
+
+        const targetSet = new Set(active.targetIndices);
+        const updated = active.baseEvents.map((ev, idx) =>
+          targetSet.has(idx)
+            ? { ...ev, timestampMs: Math.max(0, Math.round(ev.timestampMs + deltaMs)) }
+            : ev
+        );
+        const sign = deltaMs >= 0 ? "+" : "";
         onShiftAllLive(
           updated,
-          `ลากขยับคอร์ด+เนื้อเพลง ${sign}${(safeDelta / 1000).toFixed(1)}s`
+          didSnap
+            ? `ดูดติดเส้นเวลา ${formatTenths(currentMs)} (${active.label})`
+            : `ลาก ${active.label} ${sign}${(deltaMs / 1000).toFixed(1)}s → ${formatTenths(
+                Math.max(0, active.anchorMs + deltaMs)
+              )}`
         );
-      } else if (dragMode === "stretch") {
-        const oldSpan = Math.max(1000, origin.maxMs - origin.minMs);
+      } else if (active.kind === "stretch") {
+        const deltaMs = dx / active.pxPerMs;
+        const oldSpan = Math.max(1000, active.maxMs - active.minMs);
         const newSpan = Math.max(5000, oldSpan + deltaMs);
         const ratio = newSpan / oldSpan;
-        const updated = origin.baseEvents.map((ev) => ({
+        const updated = active.baseEvents.map((ev) => ({
           ...ev,
           timestampMs: Math.max(
             0,
-            Math.round(origin.minMs + (ev.timestampMs - origin.minMs) * ratio)
+            Math.round(active.minMs + (ev.timestampMs - active.minMs) * ratio)
           ),
         }));
         onShiftAllLive(
           updated,
-          `ยืด/หดความยาวคอร์ด+เนื้อเพลงเป็น ${formatTenths(
-            origin.minMs + newSpan
-          )} (${Math.round(ratio * 100)}%)`
+          `ยืด/หดความยาวเป็น ${formatTenths(active.minMs + newSpan)} (${Math.round(
+            ratio * 100
+          )}%)`
         );
       }
     };
 
     const onUp = () => {
-      setDragMode("none");
-      dragOriginRef.current = null;
+      const active = dragRef.current;
+      if (active.kind === "move-events" && !active.moved) {
+        // Treat as normal click: select & seek
+        onSelectEvent(active.clickEventIndex);
+        onSeekMs(active.clickSeekMs);
+      }
+      dragRef.current = { kind: "none" };
+      setIsDragging(false);
+      setSnappedToPlayhead(false);
     };
 
     window.addEventListener("pointermove", onMove);
@@ -236,9 +290,47 @@ export function MultiTrackSyncTimeline({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [dragMode, onShiftAllLive]);
+  }, [isDragging, currentMs, onBeginDragHistory, onShiftAllLive, onSelectEvent, onSeekMs]);
 
-  const startTrackDrag = (mode: "move" | "stretch", e: React.PointerEvent) => {
+  const computeTargetIndices = (baseIndices: number[], firstIndex: number): number[] => {
+    if (dragAffectMode === "all") {
+      return chordEvents.map((_, i) => i);
+    }
+    if (dragAffectMode === "ripple") {
+      return chordEvents.map((_, i) => i).filter((i) => i >= firstIndex);
+    }
+    return baseIndices;
+  };
+
+  const startMoveEventsDrag = (
+    e: React.PointerEvent,
+    baseIndices: number[],
+    firstIndex: number,
+    anchorMs: number,
+    label: string
+  ) => {
+    e.stopPropagation();
+    const el = trackAreaRef.current;
+    if (!el || chordEvents.length === 0) return;
+    const widthPx = el.getBoundingClientRect().width;
+    if (widthPx <= 0) return;
+
+    dragRef.current = {
+      kind: "move-events",
+      targetIndices: computeTargetIndices(baseIndices, firstIndex),
+      anchorMs,
+      label,
+      startX: e.clientX,
+      moved: false,
+      clickEventIndex: firstIndex,
+      clickSeekMs: anchorMs,
+      baseEvents: chordEvents.map((ev) => ({ ...ev })),
+      pxPerMs: widthPx / totalAxisMs,
+    };
+    setIsDragging(true);
+  };
+
+  const startStretchDrag = (e: React.PointerEvent) => {
     e.stopPropagation();
     const el = trackAreaRef.current;
     if (!el || chordEvents.length === 0) return;
@@ -246,14 +338,34 @@ export function MultiTrackSyncTimeline({
     if (widthPx <= 0) return;
 
     onBeginDragHistory();
-    dragOriginRef.current = {
+    dragRef.current = {
+      kind: "stretch",
       startX: e.clientX,
       baseEvents: chordEvents.map((ev) => ({ ...ev })),
       minMs: minChordMs,
       maxMs: maxChordMs,
       pxPerMs: widthPx / totalAxisMs,
     };
-    setDragMode(mode);
+    setIsDragging(true);
+  };
+
+  const handleFitLengthToMp3 = () => {
+    if (!durationMs || chordEvents.length < 2) return;
+    const oldSpan = Math.max(1000, maxChordMs - minChordMs);
+    const targetEnd = Math.max(minChordMs + 5000, durationMs - 2000);
+    const ratio = (targetEnd - minChordMs) / oldSpan;
+    onBeginDragHistory();
+    const updated = chordEvents.map((ev) => ({
+      ...ev,
+      timestampMs: Math.max(
+        0,
+        Math.round(minChordMs + (ev.timestampMs - minChordMs) * ratio)
+      ),
+    }));
+    onShiftAllLive(
+      updated,
+      `ปรับความยาวคอร์ด+เนื้อเพลงให้พอดี MP3 (${formatTenths(targetEnd)}) แล้ว`
+    );
   };
 
   const handleRulerOrWaveClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -264,9 +376,9 @@ export function MultiTrackSyncTimeline({
     onSeekMs(Math.round(ratio * totalAxisMs));
   };
 
-  // Ruler tick marks every 15s or 30s depending on duration/zoom
   const rulerTicks = useMemo(() => {
-    const stepMs = zoom >= 2.5 ? 10000 : zoom >= 1.5 ? 15000 : 30000;
+    const stepMs =
+      zoom >= 7 ? 2000 : zoom >= 4 ? 5000 : zoom >= 2.5 ? 10000 : zoom >= 1.5 ? 15000 : 30000;
     const ticks: number[] = [];
     for (let t = 0; t <= totalAxisMs; t += stepMs) {
       ticks.push(t);
@@ -278,7 +390,10 @@ export function MultiTrackSyncTimeline({
   const chordStartPct = totalAxisMs > 0 ? (minChordMs / totalAxisMs) * 100 : 0;
   const chordSpanPct =
     totalAxisMs > 0
-      ? Math.max(2, ((Math.max(maxChordMs, minChordMs + 2000) - minChordMs) / totalAxisMs) * 100)
+      ? Math.max(
+          2,
+          ((Math.max(maxChordMs, minChordMs + 2000) - minChordMs) / totalAxisMs) * 100
+        )
       : 100;
 
   const lengthDiffSec =
@@ -286,32 +401,74 @@ export function MultiTrackSyncTimeline({
 
   return (
     <div className="rounded-xl border border-white/[0.09] bg-[#0b0d12] overflow-hidden select-none">
-      {/* Summary Header comparing MP3 length vs Chords/Lyrics span */}
+      {/* Summary Header + Drag Mode Switcher + 1-click Fit-to-MP3 */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#101319] px-3 py-2 text-[11px]">
-        <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+        <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
           <span className="text-amber-400">
-            1. MP3: 00:00.0 → {formatTenths(durationMs)}
+            1. MP3: {formatTenths(durationMs)}
           </span>
           <span className="text-sky-300">
-            2–3. คอร์ด/เนื้อเพลง: {formatTenths(minChordMs)} → {formatTenths(maxChordMs)}
+            2–3. คอร์ด/เนื้อ: {formatTenths(minChordMs)} → {formatTenths(maxChordMs)}
           </span>
-          {lengthDiffSec !== null && Math.abs(lengthDiffSec) >= 1 && (
-            <span
-              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                lengthDiffSec > 0
-                  ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
-                  : "bg-sky-500/15 text-sky-300 border border-sky-500/30"
-              }`}
-            >
-              {lengthDiffSec > 0
-                ? `คอร์ดยาวกว่าเพลง +${lengthDiffSec.toFixed(1)}s`
-                : `คอร์ดสั้นกว่าเพลง ${lengthDiffSec.toFixed(1)}s`}
-            </span>
+          {lengthDiffSec !== null && Math.abs(lengthDiffSec) >= 2 && (
+            <>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                  lengthDiffSec > 0
+                    ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                    : "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                }`}
+              >
+                {lengthDiffSec > 0
+                  ? `ยาวกว่า MP3 +${lengthDiffSec.toFixed(1)}s`
+                  : `สั้นกว่า MP3 ${lengthDiffSec.toFixed(1)}s`}
+              </span>
+              <button
+                type="button"
+                onClick={handleFitLengthToMp3}
+                className="cursor-pointer inline-flex items-center gap-1 rounded bg-amber-500/20 border border-amber-500/40 px-2 py-0.5 font-sans text-[10px] font-semibold text-amber-300 hover:bg-amber-500/30 transition-colors"
+                title="ยืด/หดความยาวคอร์ดและเนื้อเพลงทั้งหมดให้จบพอดีกับความยาวไฟล์ MP3"
+              >
+                <Wand2 className="h-3 w-3" />
+                ปรับความยาวให้พอดี MP3
+              </button>
+            </>
           )}
         </div>
-        <span className="text-zinc-400">
-          ลากแถบสีฟ้า/เขียวซ้าย-ขวาเพื่อเลื่อน · ดึงขอบขวาเพื่อยืด/หดให้ยาวเท่า MP3
-        </span>
+
+        {/* Drag mode selector */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 text-zinc-400">
+            <Magnet
+              className={`h-3 w-3 ${
+                snappedToPlayhead ? "text-emerald-400" : "text-amber-400"
+              }`}
+            />
+            เวลาลาก:
+          </span>
+          <div className="flex items-center rounded-md border border-white/10 bg-[#14171d] p-0.5 text-[10px]">
+            {(
+              [
+                { id: "ripple", label: "ดันท่อนหลังตาม" },
+                { id: "single", label: "เฉพาะชิ้นที่จับ" },
+                { id: "all", label: "ทั้งเพลง" },
+              ] as Array<{ id: DragAffectMode; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onDragAffectModeChange(opt.id)}
+                className={`cursor-pointer rounded px-2 py-0.5 font-medium transition-colors ${
+                  dragAffectMode === opt.id
+                    ? "bg-amber-500 text-zinc-950 font-semibold"
+                    : "text-zinc-400 hover:text-stone-200"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Scrollable 3-Track Container */}
@@ -321,12 +478,20 @@ export function MultiTrackSyncTimeline({
           style={{ width: widthPct, minWidth: "100%" }}
           className="relative"
         >
-          {/* Shared Vertical Playhead cutting through all 3 tracks */}
+          {/* Shared Vertical Playhead cutting through all 3 tracks (glows green when snapped!) */}
           <div
-            className="pointer-events-none absolute top-0 bottom-0 z-30 w-[2px] bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.9)]"
+            className={`pointer-events-none absolute top-0 bottom-0 z-30 w-[2px] transition-colors ${
+              snappedToPlayhead
+                ? "bg-emerald-400 shadow-[0_0_14px_rgba(16,185,129,1)]"
+                : "bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.9)]"
+            }`}
             style={{ left: `${Math.min(100, Math.max(0, playheadPct))}%` }}
           >
-            <div className="absolute top-0 -left-[5px] h-2.5 w-3 rounded-b-sm bg-amber-400" />
+            <div
+              className={`absolute top-0 -left-[5px] h-2.5 w-3 rounded-b-sm ${
+                snappedToPlayhead ? "bg-emerald-400" : "bg-amber-400"
+              }`}
+            />
           </div>
 
           {/* 0. Shared Time Ruler */}
@@ -351,134 +516,117 @@ export function MultiTrackSyncTimeline({
             className="relative h-[62px] cursor-pointer border-b border-white/[0.08] bg-[#0d1016]"
           >
             <span className="pointer-events-none absolute left-2 top-1 z-20 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-              1 · Wave MP3 (แกนหลัก)
+              1 · Wave MP3 (แกนหลัก · คลิกตั้งเส้นเวลา)
             </span>
             <canvas ref={waveCanvasRef} className="h-full w-full block" />
           </div>
 
-          {/* TRACK 2: Chords Track (Draggable + Right-Edge Stretch Handle) */}
-          <div className="relative h-[54px] border-b border-white/[0.08] bg-[#0b0e14]">
+          {/* TRACK 2: Chords Track (Drag individual chords OR whole bar OR right-edge stretch) */}
+          <div className="relative h-[58px] border-b border-white/[0.08] bg-[#0b0e14]">
             <span className="pointer-events-none absolute left-2 top-1 z-20 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
-              2 · คอร์ด ({chordEvents.length})
+              2 · คอร์ด ({chordEvents.length}) · ลากแต่ละคอร์ดชนเส้นเหลืองได้เลย
             </span>
 
             {chordEvents.length > 0 && (
-              <div
-                onPointerDown={(e) => startTrackDrag("move", e)}
-                style={{
-                  left: `${chordStartPct}%`,
-                  width: `${chordSpanPct}%`,
-                }}
-                className={`absolute top-5 bottom-1.5 rounded-md border bg-sky-500/15 transition-colors ${
-                  dragMode === "move"
-                    ? "cursor-grabbing border-sky-300 bg-sky-500/25"
-                    : "cursor-grab border-sky-400/45 hover:border-sky-300/80"
-                }`}
-                title="ลากซ้าย-ขวาเพื่อเลื่อนตำแหน่งคอร์ดและเนื้อเพลงทั้งหมด"
-              >
-                {/* Individual chord pins along the clip */}
-                <div className="relative h-full w-full overflow-hidden">
-                  {chordEvents.map((ev, idx) => {
-                    const span = Math.max(2000, maxChordMs - minChordMs);
-                    const relPct = ((ev.timestampMs - minChordMs) / span) * 100;
-                    const isNow = idx === playingEventIndex;
-                    const isCur = idx === cursorIndex;
-                    return (
-                      <button
-                        key={ev.id}
-                        type="button"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectEvent(idx);
-                          onSeekMs(ev.timestampMs);
-                        }}
-                        style={{ left: `${relPct}%` }}
-                        className={`cursor-pointer absolute top-1 bottom-1 -ml-px border-l pl-1 font-mono text-[10px] leading-none whitespace-nowrap ${
-                          isNow
-                            ? "z-20 border-emerald-400 text-emerald-200 font-bold"
-                            : isCur
-                            ? "z-10 border-amber-400 text-amber-200 font-bold"
-                            : "border-sky-300/35 text-sky-200/85 hover:text-white"
-                        }`}
-                        title={`#${idx + 1} ${ev.chord} @ ${formatTenths(ev.timestampMs)}`}
-                      >
-                        {ev.chord}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Right-edge stretch handle to scale tempo/length to MP3 */}
+              <>
+                {/* Background span bar with right-edge stretch handle */}
                 <div
-                  onPointerDown={(e) => startTrackDrag("stretch", e)}
-                  className="absolute right-0 top-0 bottom-0 z-20 flex w-3 cursor-ew-resize items-center justify-center rounded-r bg-sky-400/40 hover:bg-sky-300/80 text-zinc-950"
-                  title="ดึงขอบขวาเพื่อยืด/หดความยาวคอร์ดและเนื้อเพลงให้พอดีความยาว MP3"
+                  style={{
+                    left: `${chordStartPct}%`,
+                    width: `${chordSpanPct}%`,
+                  }}
+                  className="pointer-events-none absolute top-6 bottom-1.5 rounded-md border border-sky-400/25 bg-sky-500/[0.08]"
+                />
+                <div
+                  onPointerDown={startStretchDrag}
+                  style={{
+                    left: `calc(${chordStartPct + chordSpanPct}% - 12px)`,
+                  }}
+                  className="absolute top-6 bottom-1.5 z-20 flex w-3 cursor-ew-resize items-center justify-center rounded-r bg-sky-400/50 hover:bg-sky-300 text-zinc-950"
+                  title="ดึงขอบขวาเพื่อยืด/หดความยาวคอร์ดและเนื้อเพลงให้พอดี MP3"
                 >
                   <MoveHorizontal className="h-3 w-3" />
                 </div>
-              </div>
+
+                {/* Individually draggable chord items directly on master time axis */}
+                {chordEvents.map((ev, idx) => {
+                  const leftPct = (ev.timestampMs / totalAxisMs) * 100;
+                  const isNow = idx === playingEventIndex;
+                  const isCur = idx === cursorIndex;
+                  return (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      onPointerDown={(e) =>
+                        startMoveEventsDrag(
+                          e,
+                          [idx],
+                          idx,
+                          ev.timestampMs,
+                          `คอร์ด #${idx + 1} (${ev.chord})`
+                        )
+                      }
+                      style={{ left: `${leftPct}%` }}
+                      className={`cursor-grab active:cursor-grabbing absolute top-6 bottom-1.5 rounded border px-1 font-mono text-[10px] leading-none whitespace-nowrap transition-colors ${
+                        isNow
+                          ? "z-20 border-emerald-400 bg-emerald-500/30 text-emerald-100 font-bold"
+                          : isCur
+                          ? "z-10 border-amber-400 bg-amber-500/30 text-amber-100 font-bold"
+                          : "border-sky-400/40 bg-[#121a28]/90 text-sky-200 hover:border-sky-300 hover:bg-sky-500/25"
+                      }`}
+                      title={`ลากซ้าย-ขวาเพื่อขยับคอร์ด #${idx + 1} (${ev.chord} @ ${formatTenths(
+                        ev.timestampMs
+                      )})`}
+                    >
+                      {ev.chord}
+                    </button>
+                  );
+                })}
+              </>
             )}
           </div>
 
-          {/* TRACK 3: Lyrics Track (Aligned to same time axis, draggable) */}
-          <div className="relative h-[54px] bg-[#0a0d12]">
+          {/* TRACK 3: Lyrics Track (Each lyric block individually draggable directly to the playhead!) */}
+          <div className="relative h-[58px] bg-[#0a0d12]">
             <span className="pointer-events-none absolute left-2 top-1 z-20 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-              3 · เนื้อเพลง ({lyricBlocks.length} ท่อน)
+              3 · เนื้อเพลง ({lyricBlocks.length} ท่อน) · จับกรอบเนื้อร้องลากชนเส้นเหลืองได้เลย
             </span>
 
-            {lyricBlocks.length > 0 && (
-              <div
-                onPointerDown={(e) => startTrackDrag("move", e)}
-                style={{
-                  left: `${chordStartPct}%`,
-                  width: `${chordSpanPct}%`,
-                }}
-                className={`absolute top-5 bottom-1.5 rounded-md border bg-emerald-500/10 ${
-                  dragMode === "move"
-                    ? "cursor-grabbing border-emerald-300 bg-emerald-500/20"
-                    : "cursor-grab border-emerald-500/40 hover:border-emerald-400/80"
-                }`}
-                title="ลากซ้าย-ขวาเพื่อเลื่อนเนื้อเพลงและคอร์ดให้ตรงกับเสียงร้องบน MP3"
-              >
-                <div className="relative h-full w-full overflow-hidden">
-                  {lyricBlocks.map((b) => {
-                    const span = Math.max(2000, maxChordMs - minChordMs);
-                    const leftPct = ((b.startMs - minChordMs) / span) * 100;
-                    const blockW = Math.max(
-                      1.5,
-                      ((b.endMs - b.startMs) / span) * 100
-                    );
-                    const isActive =
-                      currentMs >= b.startMs && currentMs < b.endMs;
-                    return (
-                      <button
-                        key={b.lineIndex}
-                        type="button"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectEvent(b.firstEventIndex);
-                          onSeekMs(b.startMs);
-                        }}
-                        style={{ left: `${leftPct}%`, width: `${blockW}%` }}
-                        className={`cursor-pointer absolute top-0.5 bottom-0.5 overflow-hidden rounded-sm border px-1 text-left text-[10px] truncate transition-colors ${
-                          isActive
-                            ? "z-10 border-emerald-400 bg-emerald-500/35 text-white font-semibold"
-                            : "border-emerald-500/25 bg-emerald-500/10 text-emerald-200/80 hover:bg-emerald-500/20"
-                        }`}
-                        title={`${formatTenths(b.startMs)} — ${b.text}`}
-                      >
-                        {b.text}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-40">
-                  <GripHorizontal className="h-3 w-3 text-emerald-300" />
-                </div>
-              </div>
-            )}
+            {lyricBlocks.map((b) => {
+              const leftPct = (b.startMs / totalAxisMs) * 100;
+              const blockW = Math.max(
+                1.2,
+                ((b.endMs - b.startMs) / totalAxisMs) * 100
+              );
+              const isActive = currentMs >= b.startMs && currentMs < b.endMs;
+              const isCursorBlock = b.eventIndices.includes(cursorIndex);
+              return (
+                <button
+                  key={b.lineIndex}
+                  type="button"
+                  onPointerDown={(e) =>
+                    startMoveEventsDrag(
+                      e,
+                      b.eventIndices,
+                      b.firstEventIndex,
+                      b.startMs,
+                      `ท่อน “${b.text.slice(0, 18)}”`
+                    )
+                  }
+                  style={{ left: `${leftPct}%`, width: `${blockW}%` }}
+                  className={`cursor-grab active:cursor-grabbing absolute top-6 bottom-1.5 overflow-hidden rounded border px-1.5 text-left text-[10px] truncate transition-colors ${
+                    isActive
+                      ? "z-20 border-emerald-400 bg-emerald-500/35 text-white font-semibold"
+                      : isCursorBlock
+                      ? "z-10 border-amber-400 bg-amber-500/25 text-amber-100 font-medium"
+                      : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200/85 hover:border-emerald-300 hover:bg-emerald-500/20"
+                  }`}
+                  title={`ลากซ้าย-ขวาเพื่อขยับท่อนนี้ (${formatTenths(b.startMs)}) — ${b.text}`}
+                >
+                  {b.text}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>

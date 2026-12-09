@@ -23,7 +23,10 @@ import {
 } from "lucide-react";
 import type { ChordEvent, ParsedLine } from "@/types/studio";
 import { BackingAudioEngine, type WaveformData } from "@/lib/audio/backing-engine";
-import { MultiTrackSyncTimeline } from "@/components/MultiTrackSyncTimeline";
+import {
+  MultiTrackSyncTimeline,
+  type DragAffectMode,
+} from "@/components/MultiTrackSyncTimeline";
 import { getChordDefinition } from "@/lib/chord-db";
 import {
   preloadGuitarSamples,
@@ -81,8 +84,19 @@ export function TapToSyncEditor({
   const [durationMs, setDurationMs] = useState(0);
   const [cursorIndex, setCursorIndex] = useState(0);
   const [shiftScope, setShiftScope] = useState<ShiftScope>("all");
+  const [dragAffectMode, setDragAffectMode] = useState<DragAffectMode>("ripple");
   const [zoom, setZoom] = useState(1);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [highwayDragging, setHighwayDragging] = useState(false);
+  const highwayDragRef = useRef<{
+    idx: number;
+    startX: number;
+    moved: boolean;
+    anchorMs: number;
+    baseEvents: ChordEvent[];
+    targetIndices: number[];
+    chord: string;
+  } | null>(null);
 
   // Audio mix: Backing track + Guitar Guide synth
   const [guideEnabled, setGuideEnabled] = useState(true);
@@ -386,9 +400,9 @@ export function TapToSyncEditor({
     [shiftScope, cursorIndex, pushHistory, applyEventsUpdate]
   );
 
-  const handleSnapCursorToNow = (shiftFollowing: boolean) => {
+  const handleSnapEventToNow = (targetIdx: number, mode: DragAffectMode) => {
     const current = eventsRef.current;
-    const target = current[cursorIndex];
+    const target = current[targetIdx];
     if (!target) return;
 
     pushHistory(current);
@@ -396,22 +410,33 @@ export function TapToSyncEditor({
     const deltaMs = nowMs - target.timestampMs;
 
     const updated = current.map((ev, idx) => {
-      if (idx === cursorIndex) return { ...ev, timestampMs: nowMs };
-      if (shiftFollowing && idx > cursorIndex) {
-        return { ...ev, timestampMs: Math.max(0, Math.round(ev.timestampMs + deltaMs)) };
-      }
-      return ev;
+      const shouldMove =
+        mode === "all" ||
+        (mode === "ripple" && idx >= targetIdx) ||
+        (mode === "single" && idx === targetIdx);
+      if (!shouldMove) return ev;
+      return { ...ev, timestampMs: Math.max(0, Math.round(ev.timestampMs + deltaMs)) };
     });
+
+    setCursorIndex(targetIdx);
     applyEventsUpdate(updated);
     setCumulativeShiftMs((prev) => prev + deltaMs);
     const sign = deltaMs >= 0 ? "+" : "";
+    const modeLabel =
+      mode === "all"
+        ? "ทั้งเพลง"
+        : mode === "ripple"
+        ? "ดันท่อนหลังตาม"
+        : "เฉพาะจุดนี้";
     setLastShiftMsg(
-      shiftFollowing
-        ? `ดึง #${cursorIndex + 1} (${target.chord}) มาตรง ${formatMs(nowMs)} + เลื่อนท่อนหลังตาม (${sign}${(
-            deltaMs / 1000
-          ).toFixed(1)}s)`
-        : `ตั้งเวลา #${cursorIndex + 1} (${target.chord}) = ${formatMs(nowMs)}`
+      `ปักหมุด #${targetIdx + 1} (${target.chord}) ตรง ${formatMs(nowMs)} (${modeLabel} ${sign}${(
+        deltaMs / 1000
+      ).toFixed(1)}s)`
     );
+  };
+
+  const handleSnapCursorToNow = (shiftFollowing: boolean) => {
+    handleSnapEventToNow(cursorIndex, shiftFollowing ? "ripple" : "single");
   };
 
   const handleUndoEdit = () => {
@@ -513,9 +538,9 @@ export function TapToSyncEditor({
     ? lyricSnippetByEventId.get(selectedEvent.id) || ""
     : "";
 
-  // Visible window for the Note-Time Highway (around playhead at 160px)
+  // Visible window for the Note-Time Highway (around playhead at 140px)
   const PLAYHEAD_X = 140;
-  const pxPerMs = 0.11 * zoom; // 110px/sec at 1.0x
+  const pxPerMs = 0.11 * Math.min(zoom, 4); // Smooth Note-Time scroll scale
   const visibleEvents = useMemo(() => {
     const windowBeforeMs = PLAYHEAD_X / pxPerMs + 1200;
     const windowAfterMs = 1100 / pxPerMs + 1500;
@@ -527,6 +552,82 @@ export function TapToSyncEditor({
           ev.timestampMs <= currentMs + windowAfterMs
       );
   }, [chordEvents, currentMs, pxPerMs]);
+
+  // Dragging chords directly on the Note-Time Highway (3) onto the yellow playhead line
+  useEffect(() => {
+    if (!highwayDragging) return;
+    const onMove = (e: PointerEvent) => {
+      const drag = highwayDragRef.current;
+      if (!drag) return;
+      const dx = e.clientX - drag.startX;
+      if (!drag.moved && Math.abs(dx) < 4) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        pushHistory(drag.baseEvents);
+      }
+
+      let deltaMs = dx / pxPerMs;
+      // Magnetic snap to playhead when within 12px
+      const projectedMs = drag.anchorMs + deltaMs;
+      if (Math.abs((projectedMs - currentMs) * pxPerMs) <= 12) {
+        deltaMs = currentMs - drag.anchorMs;
+      }
+
+      const targetSet = new Set(drag.targetIndices);
+      const updated = drag.baseEvents.map((ev, idx) =>
+        targetSet.has(idx)
+          ? { ...ev, timestampMs: Math.max(0, Math.round(ev.timestampMs + deltaMs)) }
+          : ev
+      );
+      applyEventsUpdate(updated);
+      const sign = deltaMs >= 0 ? "+" : "";
+      setLastShiftMsg(
+        `ลากคอร์ด ${drag.chord} บน Note-Time ${sign}${(deltaMs / 1000).toFixed(1)}s → ${formatMs(
+          Math.max(0, drag.anchorMs + deltaMs)
+        )}`
+      );
+    };
+
+    const onUp = () => {
+      const drag = highwayDragRef.current;
+      if (drag && !drag.moved) {
+        setCursorIndex(drag.idx);
+        handleSeek(drag.anchorMs);
+        previewChordSound(drag.chord);
+      }
+      highwayDragRef.current = null;
+      setHighwayDragging(false);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [highwayDragging, pxPerMs, currentMs, pushHistory, applyEventsUpdate]);
+
+  const startHighwayChordDrag = (e: React.PointerEvent, ev: ChordEvent, idx: number) => {
+    e.stopPropagation();
+    const current = eventsRef.current;
+    const targetIndices =
+      dragAffectMode === "all"
+        ? current.map((_, i) => i)
+        : dragAffectMode === "ripple"
+        ? current.map((_, i) => i).filter((i) => i >= idx)
+        : [idx];
+
+    highwayDragRef.current = {
+      idx,
+      startX: e.clientX,
+      moved: false,
+      anchorMs: ev.timestampMs,
+      baseEvents: current.map((item) => ({ ...item })),
+      targetIndices,
+      chord: ev.chord,
+    };
+    setHighwayDragging(true);
+  };
 
   return (
     <div className="studio-surface rounded-2xl p-3.5 sm:p-5 space-y-4">
@@ -547,18 +648,30 @@ export function TapToSyncEditor({
           </span>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+            onClick={() =>
+              setZoom((z) => {
+                if (z > 4) return Math.max(4, z - 2);
+                if (z > 2) return Math.max(2, z - 1);
+                return Math.max(1, Number((z - 0.5).toFixed(1)));
+              })
+            }
             className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-1.5 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="Zoom Out"
+            title="Zoom Out (1x - 10x)"
           >
             <ZoomOut className="h-3.5 w-3.5" />
           </button>
-          <span className="text-zinc-300 w-9 text-center">{zoom.toFixed(1)}x</span>
+          <span className="text-zinc-300 w-10 text-center">{zoom.toFixed(1)}x</span>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+            onClick={() =>
+              setZoom((z) => {
+                if (z < 2) return Math.min(2, Number((z + 0.5).toFixed(1)));
+                if (z < 4) return Math.min(4, z + 1);
+                return Math.min(10, z + 2);
+              })
+            }
             className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-1.5 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="Zoom In"
+            title="Zoom In (สูงสุด 10x)"
           >
             <ZoomIn className="h-3.5 w-3.5" />
           </button>
@@ -575,6 +688,8 @@ export function TapToSyncEditor({
         chordEvents={chordEvents}
         playingEventIndex={playingEventIndex}
         cursorIndex={cursorIndex}
+        dragAffectMode={dragAffectMode}
+        onDragAffectModeChange={setDragAffectMode}
         onSeekMs={handleSeek}
         onSelectEvent={(idx) => {
           setCursorIndex(idx);
@@ -595,7 +710,7 @@ export function TapToSyncEditor({
             แถบ Note-Time ไหลต่อเนื่อง (เสียงกีต้าร์ไกด์จะดีดเมื่อคอร์ดวิ่งชนเส้นเหลือง)
           </span>
           <span className="text-zinc-500 hidden sm:inline">
-            คลิกที่คอร์ดเพื่อเลือกจุดและกระโดดไปฟัง
+            ลากคอร์ดซ้าย-ขวาชนเส้นเหลืองได้เลย · คลิกเพื่อข้ามไปฟัง
           </span>
         </div>
 
@@ -653,14 +768,10 @@ export function TapToSyncEditor({
               <button
                 key={ev.id}
                 type="button"
-                onClick={() => {
-                  setCursorIndex(idx);
-                  handleSeek(ev.timestampMs);
-                  previewChordSound(ev.chord);
-                }}
+                onPointerDown={(e) => startHighwayChordDrag(e, ev, idx)}
                 style={{ transform: `translate3d(${Math.round(x)}px, 0, 0)` }}
-                className="cursor-pointer absolute top-0 bottom-0 left-0 -ml-5 w-10 flex flex-col items-center justify-between py-1 group focus:outline-none"
-                title={`#${idx + 1} ${ev.chord} @ ${formatMs(ev.timestampMs)} ${lyric}`}
+                className="cursor-grab active:cursor-grabbing absolute top-0 bottom-0 left-0 -ml-5 w-10 flex flex-col items-center justify-between py-1 group focus:outline-none"
+                title={`ลากซ้าย-ขวาเพื่อขยับ #${idx + 1} ${ev.chord} @ ${formatMs(ev.timestampMs)} ${lyric}`}
               >
                 {/* Top chord & timestamp pill */}
                 <span
@@ -1096,6 +1207,16 @@ export function TapToSyncEditor({
               (s) => s.eventId && eventIndexById.get(s.eventId) === cursorIndex
             );
 
+            const firstLineEventIdx = (() => {
+              for (const s of line.segments) {
+                if (s.eventId) {
+                  const found = eventIndexById.get(s.eventId);
+                  if (found !== undefined) return found;
+                }
+              }
+              return -1;
+            })();
+
             return (
               <div
                 key={line.lineIndex}
@@ -1103,7 +1224,7 @@ export function TapToSyncEditor({
                   if (el) lineRowRefs.current.set(line.lineIndex, el);
                   else lineRowRefs.current.delete(line.lineIndex);
                 }}
-                className={`rounded-lg px-2.5 py-2 transition-colors ${
+                className={`group/row flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 transition-colors ${
                   isPlayingLine
                     ? "bg-emerald-500/10 ring-1 ring-emerald-500/35"
                     : hasSelectedEvent
@@ -1111,7 +1232,7 @@ export function TapToSyncEditor({
                     : "hover:bg-white/[0.03]"
                 }`}
               >
-                <div className="flex flex-wrap items-end gap-x-1 gap-y-1.5 leading-snug">
+                <div className="flex flex-wrap items-end gap-x-1 gap-y-1.5 leading-snug flex-1 min-w-0">
                   {line.segments.map((seg) => {
                     const evIdx = seg.eventId
                       ? eventIndexById.get(seg.eventId) ?? -1
@@ -1163,6 +1284,23 @@ export function TapToSyncEditor({
                     );
                   })}
                 </div>
+                {firstLineEventIdx >= 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleSnapEventToNow(firstLineEventIdx, dragAffectMode)}
+                    className="cursor-pointer shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] font-medium text-emerald-300 opacity-80 hover:opacity-100 hover:bg-emerald-500/25 transition-all"
+                    title={`ดึงบรรทัดนี้มาตรงเส้นเวลาปัจจุบัน ${formatMs(currentMs)} (${
+                      dragAffectMode === "ripple"
+                        ? "ดันท่อนหลังตาม"
+                        : dragAffectMode === "all"
+                        ? "ทั้งเพลง"
+                        : "เฉพาะจุดนี้"
+                    })`}
+                  >
+                    <Crosshair className="h-3 w-3" />
+                    ตรงนี้ {formatMs(currentMs)}
+                  </button>
+                )}
               </div>
             );
           })}
