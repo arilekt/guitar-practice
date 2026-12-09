@@ -86,11 +86,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [audioMixMode, setAudioMixMode] = useState<"backing" | "guide" | "mix">("backing");
   const synthEnabled = audioMixMode !== "backing";
   const [backingVolume, setBackingVolume] = useState(0.9);
-  const [guitarTone, setGuitarTone] = useState<GuitarTone>("electric");
-  const [guitarEffects, setGuitarEffects] = useState<GuitarEffect[]>([
-    "overdrive",
-    "reverb",
-  ]);
+  const [guitarTone, setGuitarTone] = useState<GuitarTone>("acoustic");
+  const [guitarEffects, setGuitarEffects] = useState<GuitarEffect[]>([]);
   const [synthVolume, setSynthVolume] = useState(0.85);
   const [strumPatternId, setStrumPatternId] = useState<StrumPatternId>(
     (song.strumPattern as StrumPatternId) || "pop"
