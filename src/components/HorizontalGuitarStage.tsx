@@ -190,9 +190,9 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
   }
 
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-2">
       {/* Chord / Solo Stage Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         {mode === "solo" ? (
           <div className="flex flex-wrap items-baseline gap-3">
             <span className="rounded-md bg-amber-500/15 px-2.5 py-1 font-mono text-xs font-semibold text-amber-400">
@@ -215,7 +215,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
             </div>
 
             <div className="flex items-baseline gap-3">
-              <span className="font-mono text-4xl sm:text-5xl font-bold tracking-tight text-amber-400 leading-none">
+              <span className="font-mono text-3xl sm:text-4xl font-bold tracking-tight text-amber-400 leading-none">
                 {currentChord.name}
               </span>
               {anchorFingers.size > 0 && nextChord && (
@@ -264,7 +264,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
             <span className="font-mono text-zinc-500">คลิกที่โน้ตเพื่อข้ามไปจุดนั้น</span>
           </div>
 
-          <div className="relative h-[168px] select-none overflow-hidden">
+          <div className="relative h-[138px] select-none overflow-hidden">
             {/* Fixed Left String Labels (e B G D A E) */}
             <div className="absolute inset-y-0 left-0 z-20 flex w-9 flex-col justify-between bg-[#131519]/95 border-r border-white/10 py-3 text-center font-mono text-xs font-bold">
               {TAB_STRINGS.map((st) => (
@@ -338,11 +338,11 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
         </div>
       )}
 
-      {/* Recessed Rosewood Electric Guitar Neck Bay */}
-      <div className="rounded-xl border border-white/[0.07] bg-[#0e1013] p-3 sm:p-4">
+      {/* Recessed Rosewood Electric Guitar Neck Bay (compact for iPad/laptop single-screen fit) */}
+      <div className="rounded-xl border border-white/[0.07] bg-[#0e1013] px-2.5 py-2">
         <svg
           viewBox="0 0 750 206"
-          className="w-full h-auto select-none block"
+          className="w-full max-w-[660px] max-h-[168px] mx-auto h-auto select-none block"
           role="img"
           aria-label={`Electric guitar fretboard for ${mode === "solo" ? "Solo TAB" : currentChord.name}`}
         >

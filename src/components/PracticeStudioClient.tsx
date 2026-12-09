@@ -645,7 +645,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       )}
       {/* Studio Top Bar */}
       <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#101216]/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 sm:py-2.5">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-3 py-1.5">
           {/* Left: Back + Song Identity */}
           <div className="flex items-center gap-3 min-w-0">
             <Link
@@ -800,10 +800,10 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-4 space-y-4">
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-2.5 space-y-2.5">
         {/* Expandable Studio Drawers */}
         {drawer === "synth" && (
-          <section className="studio-surface rounded-xl p-4 space-y-4">
+          <section className="studio-surface rounded-xl p-3 space-y-2.5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 items-end">
               <div className="space-y-2">
                 <span className="text-xs font-medium text-zinc-300">รูปแบบกีตาร์</span>
@@ -969,7 +969,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         )}
 
         {/* PRIMARY STAGE: Full-Width Horizontal Rosewood Fretboard + 8-Beat Strum Strip */}
-        <section className="studio-surface rounded-2xl p-4 sm:p-5 space-y-4">
+        <section className="studio-surface rounded-2xl p-2.5 sm:p-3 space-y-2.5">
           <HorizontalGuitarStage
             mode={
               trackMode === "solo" ||
@@ -1078,7 +1078,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         {/* SECONDARY STAGE: Transport Bar + Multi-Line Smooth Fading Karaoke Lyrics */}
         <section className="studio-surface rounded-2xl overflow-hidden">
           {/* Integrated Studio Transport Bar */}
-          <div className="border-b border-white/[0.08] bg-[#101216] px-4 py-3 space-y-2.5">
+          <div className="border-b border-white/[0.08] bg-[#101216] px-3 py-2 space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <button
@@ -1242,7 +1242,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
           </div>
 
           <div
-            className="relative h-[340px] sm:h-[380px] overflow-y-auto px-4 sm:px-10 py-24 scroll-smooth"
+            className="relative h-[200px] sm:h-[235px] lg:h-[280px] overflow-y-auto px-4 sm:px-8 py-10 sm:py-14 scroll-smooth"
             style={{
               maskImage:
                 "linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)",
