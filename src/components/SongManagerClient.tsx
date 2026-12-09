@@ -19,6 +19,8 @@ import {
   FileAudio,
   CheckCircle2,
   BookOpen,
+  Library,
+  X,
 } from "lucide-react";
 import type { ChordEvent, MediaType, Song, StrumPatternId } from "@/types/studio";
 import { parseChordSheet } from "@/lib/chord-parser";
@@ -156,6 +158,7 @@ export function SongManagerClient() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"chords" | "sync" | "tuner">("chords");
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
 
   const selectedSong = useMemo(
     () => songs.find((s) => s.id === selectedId) ?? null,
@@ -615,27 +618,44 @@ export function SongManagerClient() {
     <div className="min-h-screen flex flex-col bg-[#0b0c0e] text-[#f5f5f4]">
       {/* Studio Top Header */}
       <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#101216]/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#181b21]">
+        <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-2.5 px-3 sm:px-5 py-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#181b21]">
               <Music2 className="h-5 w-5 text-amber-400" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-base font-semibold tracking-tight text-stone-100">
+                <h1 className="text-base font-semibold tracking-tight text-stone-100 whitespace-nowrap">
                   Guitar Studio
                 </h1>
                 <span
-                  className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300 tabular-nums"
+                  className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300 tabular-nums whitespace-nowrap"
                   title={`v${APP_VERSION} · build ${BUILD_SHA}`}
                 >
                   v{APP_VERSION} · {BUILD_SHA}
                 </span>
               </div>
-              <p className="text-xs text-zinc-400 leading-tight">
-                คลังเพลง · แยกคอร์ด · Tap-to-Sync
-              </p>
+              {selectedSong ? (
+                <p className="truncate text-xs text-zinc-400 leading-tight">
+                  กำลังแก้: <span className="text-stone-200 font-medium">{selectedSong.title}</span>
+                  {selectedSong.artist ? ` · ${selectedSong.artist}` : ""} · {bpm} BPM
+                </p>
+              ) : (
+                <p className="text-xs text-zinc-400 leading-tight">
+                  คลังเพลง · แยกคอร์ด · Tap-to-Sync
+                </p>
+              )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setLibraryOpen(true)}
+              className="cursor-pointer ml-1 inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 transition-colors whitespace-nowrap"
+              title="เปิดเมนูคลังเพลง / เพิ่มเพลงใหม่"
+            >
+              <Library className="h-3.5 w-3.5" />
+              <span>คลังเพลง ({loadingSongs ? "..." : songs.length})</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
@@ -704,17 +724,37 @@ export function SongManagerClient() {
         )}
       </header>
 
-      {/* Main 2-Column Workspace */}
-      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-3 sm:p-4 pb-24 sm:pb-4 lg:grid-cols-[296px_1fr]">
-        {/* Left Sidebar: Song Library */}
-        <aside className="studio-surface rounded-2xl p-3.5 flex flex-col gap-3 max-h-64 lg:max-h-none lg:h-[calc(100vh-92px)] lg:sticky lg:top-[76px]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-zinc-300">
-              คลังเพลง ({loadingSongs ? "..." : songs.length})
-            </span>
-            <div className="flex items-center gap-1.5">
+      {/* Song Library Slide-Over Drawer */}
+      {libraryOpen && (
+        <div
+          className="fixed inset-0 z-50 flex bg-black/70 backdrop-blur-sm"
+          onClick={() => setLibraryOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="คลังเพลง"
+        >
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm h-full bg-[#111318] border-r border-white/10 p-4 flex flex-col gap-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/[0.08]">
+              <span className="inline-flex items-center gap-2 text-sm font-semibold text-stone-100">
+                <Library className="h-4 w-4 text-amber-400" />
+                คลังเพลง ({loadingSongs ? "..." : songs.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setLibraryOpen(false)}
+                className="cursor-pointer inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#181b21] text-zinc-400 hover:text-white"
+                aria-label="ปิดคลังเพลง"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
               <label
-                className={`cursor-pointer inline-flex items-center gap-1 rounded-lg bg-amber-500/15 border border-amber-500/40 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 transition-colors ${
+                className={`cursor-pointer flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 px-3 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition-colors ${
                   saving ? "opacity-50 pointer-events-none" : ""
                 }`}
                 title="เลือกไฟล์ MP3/WAV เพื่อสร้างเพลง + ดึงชื่อและ BPM อัตโนมัติ"
@@ -724,125 +764,147 @@ export function SongManagerClient() {
                 <input
                   type="file"
                   accept="audio/*,video/mp4"
-                  onChange={handleQuickCreateFromAudio}
+                  onChange={(e) => {
+                    setLibraryOpen(false);
+                    void handleQuickCreateFromAudio(e);
+                  }}
                   disabled={saving}
                   className="hidden"
                 />
               </label>
               <button
                 type="button"
-                onClick={handleCreateSong}
+                onClick={() => {
+                  setLibraryOpen(false);
+                  void handleCreateSong();
+                }}
                 disabled={saving}
-                className="cursor-pointer inline-flex items-center gap-1 rounded-lg bg-[#1b1e24] border border-white/10 px-2 py-1.5 text-xs font-medium text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
+                className="cursor-pointer inline-flex items-center gap-1 rounded-lg bg-[#1b1e24] border border-white/10 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-white/25 hover:text-white transition-colors"
                 title="สร้างเพลงเปล่า"
               >
                 <Plus className="h-3.5 w-3.5" />
+                สร้างใหม่
               </button>
             </div>
-          </div>
 
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-500" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="ค้นหาชื่อเพลง, ศิลปิน, คอร์ด..."
-              className="w-full rounded-lg border border-white/10 bg-[#0e1013] py-2 pl-9 pr-3 text-xs text-stone-100 placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
-            />
-          </div>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-500" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="ค้นหาชื่อเพลง, ศิลปิน, คอร์ด..."
+                className="w-full rounded-lg border border-white/10 bg-[#0e1013] py-2 pl-9 pr-3 text-xs text-stone-100 placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
 
-          <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-            {filteredSongs.map((song) => {
-              const active = song.id === selectedId;
-              return (
-                <div
-                  key={song.id}
-                  onClick={() => setSelectedId(song.id)}
-                  className={`group cursor-pointer rounded-xl border p-3 transition-colors ${
-                    active
-                      ? "border-amber-500/60 bg-amber-500/10"
-                      : "border-white/[0.06] bg-[#0e1013] hover:border-white/15"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-semibold text-stone-100">
-                        {song.title}
+            <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
+              {filteredSongs.map((song) => {
+                const active = song.id === selectedId;
+                return (
+                  <div
+                    key={song.id}
+                    onClick={() => {
+                      setSelectedId(song.id);
+                      setLibraryOpen(false);
+                    }}
+                    className={`group cursor-pointer rounded-xl border p-3 transition-colors ${
+                      active
+                        ? "border-amber-500/60 bg-amber-500/10"
+                        : "border-white/[0.06] bg-[#0e1013] hover:border-white/15"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-semibold text-stone-100">
+                          {song.title}
+                        </div>
+                        <div className="truncate text-xs text-zinc-400">
+                          {song.artist || "ไม่ระบุศิลปิน"} ·{" "}
+                          <span className="font-mono text-zinc-300 tabular-nums">
+                            {song.bpm} BPM
+                          </span>
+                        </div>
                       </div>
-                      <div className="truncate text-xs text-zinc-400">
-                        {song.artist || "ไม่ระบุศิลปิน"} ·{" "}
-                        <span className="font-mono text-zinc-300 tabular-nums">
-                          {song.bpm} BPM
+                      <div className="flex items-center gap-0.5 opacity-70 group-hover:opacity-100 transition-opacity">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDuplicate(song.id);
+                          }}
+                          className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-stone-100"
+                          title="ทำสำเนา"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDelete(song.id);
+                          }}
+                          className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-rose-500/15 hover:text-rose-400"
+                          title="ลบเพลง"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {song.uniqueChords.slice(0, 6).map((ch) => (
+                        <span
+                          key={ch}
+                          className="rounded bg-[#181b21] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 border border-white/[0.06]"
+                        >
+                          {ch}
                         </span>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDuplicate(song.id);
-                        }}
-                        className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-stone-100"
-                        title="ทำสำเนา"
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDelete(song.id);
-                        }}
-                        className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-rose-500/15 hover:text-rose-400"
-                        title="ลบเพลง"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      ))}
+                      {song.uniqueChords.length > 6 && (
+                        <span className="text-[10px] font-mono text-zinc-500">
+                          +{song.uniqueChords.length - 6}
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <div className="mt-2 flex flex-wrap gap-1">
-                    {song.uniqueChords.slice(0, 6).map((ch) => (
-                      <span
-                        key={ch}
-                        className="rounded bg-[#181b21] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 border border-white/[0.06]"
-                      >
-                        {ch}
-                      </span>
-                    ))}
-                    {song.uniqueChords.length > 6 && (
-                      <span className="text-[10px] font-mono text-zinc-500">
-                        +{song.uniqueChords.length - 6}
-                      </span>
-                    )}
-                  </div>
+                );
+              })}
+              {filteredSongs.length === 0 && (
+                <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-zinc-500">
+                  ไม่พบเพลงที่ค้นหา
                 </div>
-              );
-            })}
-            {filteredSongs.length === 0 && (
-              <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-zinc-500">
-                ไม่พบเพลงที่ค้นหา
-              </div>
-            )}
-          </div>
-        </aside>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
 
-        {/* Right Workspace: Tabbed Song Prep Studio */}
+      {/* Full-Width Single-Song Workspace */}
+      <main className="mx-auto w-full max-w-[1680px] flex-1 p-3 sm:p-5 pb-24 sm:pb-6">
         <section className="space-y-4">
           {!selectedSong ? (
             <div className="studio-surface rounded-2xl p-12 text-center space-y-3">
               <p className="text-sm text-zinc-400">
-                เลือกเพลงจากด้านซ้าย หรือสร้างเพลงใหม่เพื่อเริ่มซ้อม
+                เลือกเพลงจากเมนู คลังเพลง หรือสร้างเพลงใหม่เพื่อเริ่มซ้อม
               </p>
-              <button
-                type="button"
-                onClick={handleCreateSong}
-                className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
-              >
-                <Plus className="h-4 w-4" />
-                สร้างเพลงแรก
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLibraryOpen(true)}
+                  className="cursor-pointer inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#181b21] px-4 py-2.5 text-sm font-semibold text-stone-100 hover:border-amber-500/50 transition-colors"
+                >
+                  <Library className="h-4 w-4 text-amber-400" />
+                  เปิดคลังเพลง
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateSong}
+                  className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+                >
+                  <Plus className="h-4 w-4" />
+                  สร้างเพลงแรก
+                </button>
+              </div>
             </div>
           ) : (
             <>

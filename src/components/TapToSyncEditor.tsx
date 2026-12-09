@@ -683,6 +683,7 @@ export function TapToSyncEditor({
         peaks={waveform?.peaks ?? null}
         durationMs={durationMs}
         currentMs={currentMs}
+        isPlaying={isPlaying}
         zoom={zoom}
         lines={lines}
         chordEvents={chordEvents}

@@ -10,6 +10,7 @@ interface MultiTrackSyncTimelineProps {
   peaks: Float32Array | null;
   durationMs: number;
   currentMs: number;
+  isPlaying: boolean;
   zoom: number;
   lines: ParsedLine[];
   chordEvents: ChordEvent[];
@@ -76,6 +77,7 @@ export function MultiTrackSyncTimeline({
   peaks,
   durationMs,
   currentMs,
+  isPlaying,
   zoom,
   lines,
   chordEvents,
@@ -158,6 +160,131 @@ export function MultiTrackSyncTimeline({
   }, [lines, chordEvents, totalAxisMs]);
 
   const widthPct = `${Math.round(zoom * 100)}%`;
+
+  // Group chord events into song sections (Intro, Verse 1, Chorus, ...) for per-section duration scaling
+  const sections = useMemo(() => {
+    const eventById = new Map<string, number>();
+    chordEvents.forEach((ev, idx) => eventById.set(ev.id, idx));
+
+    const result: Array<{
+      id: string;
+      label: string;
+      eventIndices: number[];
+      startIndex: number;
+      endIndex: number;
+    }> = [];
+
+    let currentLabel = "Intro";
+    let currentIndices: number[] = [];
+    let secCounter = 0;
+
+    const flush = () => {
+      if (currentIndices.length === 0) return;
+      result.push({
+        id: `sec-${secCounter++}`,
+        label: currentLabel,
+        eventIndices: currentIndices,
+        startIndex: currentIndices[0],
+        endIndex: currentIndices[currentIndices.length - 1],
+      });
+      currentIndices = [];
+    };
+
+    for (const line of lines) {
+      if (line.isSectionHeader) {
+        flush();
+        currentLabel = line.sectionLabel || `Section ${secCounter + 1}`;
+        continue;
+      }
+      for (const seg of line.segments) {
+        if (seg.eventId) {
+          const idx = eventById.get(seg.eventId);
+          if (idx !== undefined) currentIndices.push(idx);
+        }
+      }
+    }
+    flush();
+    return result;
+  }, [lines, chordEvents]);
+
+  const activeSection = useMemo(() => {
+    return (
+      sections.find((s) => s.eventIndices.includes(cursorIndex)) ??
+      sections.find((s) => s.eventIndices.includes(playingEventIndex)) ??
+      sections[0] ??
+      null
+    );
+  }, [sections, cursorIndex, playingEventIndex]);
+
+  const handleScaleSection = (ratio: number, customLabel?: string) => {
+    if (!activeSection || activeSection.eventIndices.length < 2) return;
+    const startIdx = activeSection.startIndex;
+    const endIdx = activeSection.endIndex;
+    const startMs = chordEvents[startIdx]?.timestampMs ?? 0;
+    const oldEndMs = chordEvents[endIdx]?.timestampMs ?? startMs;
+    const oldSpan = Math.max(500, oldEndMs - startMs);
+    const newSpan = Math.max(500, oldSpan * ratio);
+    const endDeltaMs = newSpan - oldSpan;
+
+    onBeginDragHistory();
+    const updated = chordEvents.map((ev, idx) => {
+      if (idx > startIdx && idx <= endIdx) {
+        return {
+          ...ev,
+          timestampMs: Math.max(0, Math.round(startMs + (ev.timestampMs - startMs) * ratio)),
+        };
+      }
+      if (idx > endIdx) {
+        return {
+          ...ev,
+          timestampMs: Math.max(0, Math.round(ev.timestampMs + endDeltaMs)),
+        };
+      }
+      return ev;
+    });
+
+    onShiftAllLive(
+      updated,
+      customLabel ||
+        `ปรับความยาวท่อน [${activeSection.label}] ${Math.round(ratio * 100)}% (ดันท่อนหลังตาม)`
+    );
+  };
+
+  const handleFitActiveSectionEndToNow = () => {
+    if (!activeSection || activeSection.eventIndices.length < 2) return;
+    const startIdx = activeSection.startIndex;
+    const endIdx = activeSection.endIndex;
+    const startMs = chordEvents[startIdx]?.timestampMs ?? 0;
+    const oldEndMs = chordEvents[endIdx]?.timestampMs ?? startMs;
+    if (currentMs <= startMs + 400) return;
+    const oldSpan = Math.max(500, oldEndMs - startMs);
+    const newSpan = currentMs - startMs;
+    const ratio = newSpan / oldSpan;
+    handleScaleSection(
+      ratio,
+      `หด/ยืดท่อน [${activeSection.label}] ให้จบตรง ${formatTenths(currentMs)} (${Math.round(
+        ratio * 100
+      )}%)`
+    );
+  };
+
+  // Auto-scroll horizontal timeline to follow yellow playhead while playing (like Note-Time)
+  useEffect(() => {
+    if (!isPlaying || isDragging || zoom <= 1) return;
+    const scroller = scrollRef.current;
+    const trackEl = trackAreaRef.current;
+    if (!scroller || !trackEl || totalAxisMs <= 0) return;
+
+    const totalW = trackEl.getBoundingClientRect().width;
+    const viewW = scroller.clientWidth;
+    if (totalW <= viewW) return;
+
+    const playheadX = (currentMs / totalAxisMs) * totalW;
+    const targetScrollLeft = Math.max(0, Math.min(totalW - viewW, playheadX - viewW * 0.28));
+    if (Math.abs(scroller.scrollLeft - targetScrollLeft) > 8) {
+      scroller.scrollLeft = targetScrollLeft;
+    }
+  }, [isPlaying, isDragging, currentMs, totalAxisMs, zoom]);
 
   // Draw Track 1 MP3 Waveform across `0 -> durationMs` inside `totalAxisMs`
   useEffect(() => {
@@ -470,6 +597,61 @@ export function MultiTrackSyncTimeline({
           </div>
         </div>
       </div>
+
+      {/* Per-Section Duration Scaler (compress/stretch each Verse/Chorus to match MP3) */}
+      {activeSection && activeSection.eventIndices.length >= 2 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0e1117] px-3 py-1.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-zinc-400">ยืด/หดเฉพาะท่อน:</span>
+            <select
+              value={activeSection.id}
+              onChange={(e) => {
+                const sec = sections.find((s) => s.id === e.target.value);
+                if (sec) {
+                  onSelectEvent(sec.startIndex);
+                  const ev = chordEvents[sec.startIndex];
+                  if (ev) onSeekMs(ev.timestampMs);
+                }
+              }}
+              className="rounded border border-white/15 bg-[#161a23] px-2 py-0.5 font-mono text-[11px] text-amber-300 focus:border-amber-500 focus:outline-none"
+            >
+              {sections.map((s) => (
+                <option key={s.id} value={s.id}>
+                  [{s.label}] ({s.eventIndices.length} คอร์ด)
+                </option>
+              ))}
+            </select>
+            {[
+              { label: "หด -10%", ratio: 0.9 },
+              { label: "หด -5%", ratio: 0.95 },
+              { label: "ยืด +5%", ratio: 1.05 },
+              { label: "ยืด +10%", ratio: 1.1 },
+            ].map((b) => (
+              <button
+                key={b.label}
+                type="button"
+                onClick={() => handleScaleSection(b.ratio)}
+                className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                  b.ratio < 1
+                    ? "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                }`}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={handleFitActiveSectionEndToNow}
+            className="cursor-pointer inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
+            title="เล่นเพลงไปที่จุดจบของท่อนนี้ แล้วกดปุ่มนี้เพื่อยืด/หดคอร์ดทั้งหมดในท่อนให้จบตรงเวลาปัจจุบันเป๊ะ (พร้อมดันท่อนหลังตาม)"
+          >
+            <Wand2 className="h-3 w-3" />
+            ให้ [{activeSection.label}] จบตรง {formatTenths(currentMs)}
+          </button>
+        </div>
+      )}
 
       {/* Scrollable 3-Track Container */}
       <div ref={scrollRef} className="overflow-x-auto">
