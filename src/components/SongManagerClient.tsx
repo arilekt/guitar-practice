@@ -52,6 +52,7 @@ import { TapToSyncEditor } from "@/components/TapToSyncEditor";
 import { GuitarTunerPanel } from "@/components/GuitarTunerPanel";
 import { AboutGuideModal } from "@/components/AboutGuideModal";
 import { AppFooter } from "@/components/AppFooter";
+import { APP_VERSION, BUILD_SHA } from "@/lib/build-info";
 
 const DEFAULT_TEMPLATE = `[Verse 1]
 [C]พิมพ์เนื้อเพลงพร้อมคอร์ด [G]ในวงเล็บเหลี่ยม
@@ -620,9 +621,17 @@ export function SongManagerClient() {
               <Music2 className="h-5 w-5 text-amber-400" />
             </div>
             <div>
-              <h1 className="text-base font-semibold tracking-tight text-stone-100">
-                Guitar Studio
-              </h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-semibold tracking-tight text-stone-100">
+                  Guitar Studio
+                </h1>
+                <span
+                  className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300 tabular-nums"
+                  title={`v${APP_VERSION} · build ${BUILD_SHA}`}
+                >
+                  v{APP_VERSION} · {BUILD_SHA}
+                </span>
+              </div>
               <p className="text-xs text-zinc-400 leading-tight">
                 คลังเพลง · แยกคอร์ด · Tap-to-Sync
               </p>
