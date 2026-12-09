@@ -61,13 +61,15 @@ export function LiveInputMixerPanel({
   });
   const [tuner, setTuner] = useState<TunerReading | null>(null);
 
-  // Input Chain Controls
-  const [inputGain, setInputGain] = useState(1.2);
-  const [gateEnabled, setGateEnabled] = useState(true);
-  const [gateThresholdDb, setGateThresholdDb] = useState(-48);
-  const [reverbMix, setReverbMix] = useState(0.12);
+  // Input Chain Controls (Gate OFF by default so quiet acoustic mics aren't muted)
+  const [inputGain, setInputGain] = useState(1.6);
+  const [gateEnabled, setGateEnabled] = useState(false);
+  const [gateThresholdDb, setGateThresholdDb] = useState(-58);
+  const [reverbMix, setReverbMix] = useState(0.08);
   const [monitorVol, setMonitorVol] = useState(0);
   const [latencyOffsetMs, setLatencyOffsetMs] = useState(0);
+  const [activeMicLabel, setActiveMicLabel] = useState("");
+  const lastWorkletMeterAtRef = useRef<number>(0);
 
   // Post-Take Self-Evaluation
   const [takes, setTakes] = useState<RecordingTake[]>([]);
@@ -80,7 +82,10 @@ export function LiveInputMixerPanel({
   const reviewUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const engine = new LiveInputEngine((m) => setMeter(m));
+    const engine = new LiveInputEngine((m) => {
+      lastWorkletMeterAtRef.current = performance.now();
+      setMeter(m);
+    });
     engineRef.current = engine;
     return () => {
       engine.disarm();
@@ -102,15 +107,22 @@ export function LiveInputMixerPanel({
     };
   }, [songId]);
 
-  // Chromatic tuner polling when armed
+  // Chromatic tuner + fallback meter polling when armed
   useEffect(() => {
     if (!armed) {
       setTuner(null);
       return;
     }
     const id = setInterval(() => {
-      const reading = engineRef.current?.readTuner() ?? null;
+      const eng = engineRef.current;
+      if (!eng) return;
+      const reading = eng.readTuner();
       setTuner(reading);
+      // Fallback meter via AnalyserNode if AudioWorklet didn't emit on iOS Safari
+      if (performance.now() - lastWorkletMeterAtRef.current > 300) {
+        const fb = eng.readAnalyserMeter();
+        if (fb) setMeter(fb);
+      }
     }, 90);
     return () => clearInterval(id);
   }, [armed]);
@@ -168,6 +180,7 @@ export function LiveInputMixerPanel({
         engine.setNoiseGate(gateEnabled, gateThresholdDb);
         engine.setReverbMix(reverbMix);
         engine.setMonitorVolume(monitorVol);
+        setActiveMicLabel(engine.getActiveMicLabel());
         setArmed(true);
       } catch (err) {
         setError(
@@ -246,14 +259,33 @@ export function LiveInputMixerPanel({
         ? vocalStemBlob
         : selectedTake.masterMixBlob;
 
+    if (!blob || blob.size < 100) {
+      setError("ไฟล์ที่อัดไม่มีข้อมูลเสียง (ลองตรวจสิทธิ์ไมค์หรือปิด Noise Gate แล้วอัดใหม่)");
+      return;
+    }
+
+    setError(null);
     const url = URL.createObjectURL(blob);
     reviewUrlRef.current = url;
-    const audio = new Audio(url);
+    const audio = new Audio();
+    audio.preload = "auto";
+    audio.src = url;
     audio.ontimeupdate = () => setReviewTimeMs(audio.currentTime * 1000);
     audio.onended = () => stopReviewAudio();
+    audio.onerror = () => {
+      setError("เบราว์เซอร์ไม่สามารถเล่นไฟล์เสียงที่อัดไว้ได้ (ลองสลับเป็น Master Mix หรืออัดใหม่)");
+      stopReviewAudio();
+    };
     reviewAudioRef.current = audio;
     setReviewPlaying(true);
-    void audio.play();
+    audio.play().catch((err) => {
+      setError(
+        err instanceof Error
+          ? `เล่นเสียงที่อัดไม่สำเร็จ: ${err.message}`
+          : "เล่นเสียงที่อัดไม่สำเร็จ"
+      );
+      stopReviewAudio();
+    });
   };
 
   const handleDeleteTake = async (id: string) => {
@@ -282,6 +314,7 @@ export function LiveInputMixerPanel({
             </h3>
             <p className="text-xs text-zinc-400">
               บันทึกแยก 2 แทร็กพร้อมกัน: Master Mix + เสียงกีตาร์ดิบ (Dry)
+              {armed && activeMicLabel ? ` · ไมค์: ${activeMicLabel}` : ""}
             </p>
           </div>
         </div>

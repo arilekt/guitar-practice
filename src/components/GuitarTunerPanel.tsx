@@ -46,11 +46,14 @@ export function GuitarTunerPanel() {
   const [error, setError] = useState<string | null>(null);
   const [lockedStringIdx, setLockedStringIdx] = useState<number | null>(null);
   const [reading, setReading] = useState<TunerReading | null>(null);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micLabel, setMicLabel] = useState("");
   const [tunedStrings, setTunedStrings] = useState<Set<number>>(new Set());
 
   const streamRef = useRef<MediaStream | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const silentGainRef = useRef<GainNode | null>(null);
   const bufRef = useRef<Float32Array<ArrayBuffer> | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -60,12 +63,17 @@ export function GuitarTunerPanel() {
       timerRef.current = null;
     }
     sourceRef.current?.disconnect();
+    analyserRef.current?.disconnect();
+    silentGainRef.current?.disconnect();
     sourceRef.current = null;
     analyserRef.current = null;
+    silentGainRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     setListening(false);
     setReading(null);
+    setMicLevel(0);
+    setMicLabel("");
   };
 
   useEffect(() => () => stopListening(), []);
@@ -86,20 +94,41 @@ export function GuitarTunerPanel() {
         },
       });
       streamRef.current = stream;
+      setMicLabel(stream.getAudioTracks()[0]?.label || "Microphone");
+
+      // CRITICAL for iPadOS / iOS Safari: resume AudioContext AFTER getUserMedia
+      if (ctx.state !== "running") {
+        await ctx.resume();
+      }
 
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 4096;
+      // Zero-gain path to destination forces WebKit/Safari to pull mic frames
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
       source.connect(analyser);
+      analyser.connect(silentGain);
+      silentGain.connect(ctx.destination);
 
       sourceRef.current = source;
       analyserRef.current = analyser;
+      silentGainRef.current = silentGain;
       bufRef.current = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
       setListening(true);
 
       timerRef.current = setInterval(() => {
         if (!analyserRef.current || !bufRef.current) return;
+        if (ctx.state === "suspended") {
+          void ctx.resume();
+        }
         analyserRef.current.getFloatTimeDomainData(bufRef.current);
+        let peak = 0;
+        for (let i = 0; i < bufRef.current.length; i++) {
+          const a = Math.abs(bufRef.current[i]);
+          if (a > peak) peak = a;
+        }
+        setMicLevel(Math.min(100, Math.round(peak * 220)));
         const pitch = detectPitch(bufRef.current, ctx.sampleRate);
         setReading(pitch);
       }, 85);
@@ -243,6 +272,23 @@ export function GuitarTunerPanel() {
           );
         })}
       </div>
+
+      {listening && (
+        <div className="flex items-center gap-3 rounded-lg border border-white/[0.06] bg-[#0e1013] px-3 py-1.5 text-[11px]">
+          <span className="text-zinc-400 truncate max-w-[220px]">
+            ไมค์: <span className="text-stone-200">{micLabel || "Active"}</span>
+          </span>
+          <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+            <div
+              className="h-full bg-emerald-400 transition-all duration-75"
+              style={{ width: `${micLevel}%` }}
+            />
+          </div>
+          <span className="font-mono text-zinc-400 tabular-nums w-9 text-right">
+            {micLevel}%
+          </span>
+        </div>
+      )}
 
       {/* Precision Cent Gauge & Guidance */}
       <div className="rounded-xl border border-white/[0.07] bg-[#0e1013] p-4 space-y-3">

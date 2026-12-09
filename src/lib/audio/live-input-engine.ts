@@ -35,7 +35,7 @@ export function detectPitch(
     rms += buf[i] * buf[i];
   }
   rms = Math.sqrt(rms / buf.length);
-  if (rms < 0.012) return null;
+  if (rms < 0.003) return null;
 
   const minLag = Math.floor(sampleRate / 1100);
   const maxLag = Math.min(buf.length - 1, Math.floor(sampleRate / 65));
@@ -63,7 +63,7 @@ export function detectPitch(
     }
   }
 
-  if (bestCorr < 0.72 || bestLag <= 0) return null;
+  if (bestCorr < 0.55 || bestLag <= 0) return null;
 
   const frequency = sampleRate / bestLag;
   const midiFloat = 12 * Math.log2(frequency / 440) + 69;
@@ -159,6 +159,12 @@ export class LiveInputEngine {
     });
     this.stream = stream;
 
+    // CRITICAL for iPadOS / iOS Safari: getUserMedia switches audio session to PlayAndRecord
+    // and can suspend the existing AudioContext — must resume AFTER getUserMedia!
+    if (ctx.state !== "running") {
+      await ctx.resume();
+    }
+
     this.sourceNode = ctx.createMediaStreamSource(stream);
     this.analyser = ctx.createAnalyser();
     this.analyser.fftSize = 2048;
@@ -216,6 +222,11 @@ export class LiveInputEngine {
 
     // Tuner reads directly from raw input source so gate doesn't choke quiet notes
     this.sourceNode.connect(this.analyser);
+    // Keep a zero-gain connection to destination so WebKit/Safari always pulls mic frames
+    const silentPull = ctx.createGain();
+    silentPull.gain.value = 0;
+    this.analyser.connect(silentPull);
+    silentPull.connect(ctx.destination);
 
     // Input stage -> Compressor -> (Dry + Light Reverb) -> Processed Bus
     inputStageOut.connect(this.compressorNode);
@@ -270,6 +281,24 @@ export class LiveInputEngine {
     return detectPitch(this.tunerBuffer, this.ctx.sampleRate);
   }
 
+  readAnalyserMeter(): InputMeterState | null {
+    if (!this.analyser || !this.tunerBuffer) return null;
+    this.analyser.getFloatTimeDomainData(this.tunerBuffer);
+    let peak = 0;
+    let sumSq = 0;
+    for (let i = 0; i < this.tunerBuffer.length; i++) {
+      const a = Math.abs(this.tunerBuffer[i]);
+      if (a > peak) peak = a;
+      sumSq += a * a;
+    }
+    const rms = Math.sqrt(sumSq / this.tunerBuffer.length);
+    return { peak, rms, gateOpen: rms > 0.002 };
+  }
+
+  getActiveMicLabel(): string {
+    return this.stream?.getAudioTracks()[0]?.label || "Default Microphone";
+  }
+
   /**
    * Starts simultaneous recording of:
    * 1) Dry Input (Guitar + Mic only)
@@ -293,8 +322,12 @@ export class LiveInputEngine {
       this.backingTapNode = null;
     }
     if (backingOutputNode) {
-      backingOutputNode.connect(this.masterDest);
-      this.backingTapNode = backingOutputNode;
+      try {
+        backingOutputNode.connect(this.masterDest);
+        this.backingTapNode = backingOutputNode;
+      } catch {
+        // Ignore cross-context connection failure; dry mic still records cleanly
+      }
     }
 
     const mimeType = pickRecorderMimeType();
