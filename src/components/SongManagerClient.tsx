@@ -53,6 +53,7 @@ import { generateChordsWithAI } from "@/lib/ai-chord-helper";
 import { TapToSyncEditor } from "@/components/TapToSyncEditor";
 import { GuitarTunerPanel } from "@/components/GuitarTunerPanel";
 import { AboutGuideModal } from "@/components/AboutGuideModal";
+import { GoogleSignInModal } from "@/components/GoogleSignInModal";
 import { AppFooter } from "@/components/AppFooter";
 import { APP_VERSION, BUILD_SHA } from "@/lib/build-info";
 
@@ -73,6 +74,7 @@ export function SongManagerClient() {
     firebaseConfigured,
     authError,
     signInWithGoogle,
+    signInWithGoogleIdToken,
     signOutUser,
   } = useAuth();
   const [songs, setSongs] = useState<Song[]>([]);
@@ -159,6 +161,7 @@ export function SongManagerClient() {
   const [activeTab, setActiveTab] = useState<"chords" | "sync" | "tuner">("chords");
   const [aboutOpen, setAboutOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [signInModalOpen, setSignInModalOpen] = useState(false);
 
   const selectedSong = useMemo(
     () => songs.find((s) => s.id === selectedId) ?? null,
@@ -689,7 +692,7 @@ export function SongManagerClient() {
               ) : (
                 <button
                   type="button"
-                  onClick={() => void signInWithGoogle()}
+                  onClick={() => setSignInModalOpen(true)}
                   disabled={authLoading}
                   className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#181b21] px-3 py-1.5 text-xs font-medium text-stone-100 hover:border-amber-500/50 hover:text-amber-300 transition-colors"
                 >
@@ -1193,6 +1196,13 @@ export function SongManagerClient() {
         open={aboutOpen}
         onClose={() => setAboutOpen(false)}
         userEmail={user?.email}
+      />
+
+      <GoogleSignInModal
+        open={signInModalOpen}
+        onClose={() => setSignInModalOpen(false)}
+        onIdToken={signInWithGoogleIdToken}
+        onFallbackPopup={signInWithGoogle}
       />
 
       {/* Mobile Sticky Practice CTA */}

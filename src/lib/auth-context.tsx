@@ -4,9 +4,10 @@ import React, { createContext, useContext, useEffect, useState } from "react";
 import {
   browserPopupRedirectResolver,
   getRedirectResult,
+  GoogleAuthProvider,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   type User,
 } from "firebase/auth";
@@ -21,7 +22,8 @@ interface AuthContextValue {
   loading: boolean;
   firebaseConfigured: boolean;
   authError: string | null;
-  signInWithGoogle: () => Promise<void>;
+  signInWithGoogle: () => Promise<boolean>;
+  signInWithGoogleIdToken: (idToken: string) => Promise<boolean>;
   signOutUser: () => Promise<void>;
 }
 
@@ -30,7 +32,8 @@ const AuthContext = createContext<AuthContextValue>({
   loading: false,
   firebaseConfigured: false,
   authError: null,
-  signInWithGoogle: async () => {},
+  signInWithGoogle: async () => false,
+  signInWithGoogleIdToken: async () => false,
   signOutUser: async () => {},
 });
 
@@ -46,7 +49,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
       return;
     }
-    // Complete any pending mobile redirect sign-in
     void getRedirectResult(auth, browserPopupRedirectResolver).catch((err) => {
       console.error("Redirect sign-in result error:", err);
     });
@@ -57,35 +59,55 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, []);
 
-  const signInWithGoogle = async () => {
+  const signInWithGoogleIdToken = async (idToken: string): Promise<boolean> => {
     const auth = getFirebaseAuth();
     if (!auth) {
       setAuthError("ยังไม่ได้ตั้งค่า Firebase config");
-      return;
+      return false;
     }
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
+      const cred = GoogleAuthProvider.credential(idToken);
+      const res = await signInWithCredential(auth, cred);
+      setUser(res.user);
+      return true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "เข้าสู่ระบบไม่สำเร็จ";
+      console.error("signInWithCredential failed:", err);
+      setAuthError(`เข้าสู่ระบบไม่สำเร็จ: ${msg}`);
+      return false;
+    }
+  };
+
+  const signInWithGoogle = async (): Promise<boolean> => {
+    const auth = getFirebaseAuth();
+    if (!auth) {
+      setAuthError("ยังไม่ได้ตั้งค่า Firebase config");
+      return false;
+    }
+    setAuthError(null);
+    try {
+      const res = await signInWithPopup(
+        auth,
+        googleProvider,
+        browserPopupRedirectResolver
+      );
+      setUser(res.user);
+      return true;
     } catch (err: unknown) {
       const code =
         typeof err === "object" && err !== null && "code" in err
           ? String((err as { code?: unknown }).code)
           : "";
-      if (
-        code === "auth/popup-blocked" ||
-        code === "auth/operation-not-supported-in-this-environment"
-      ) {
-        await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
-        return;
-      }
       if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
-        return;
+        return false;
       }
       if (code === "auth/unauthorized-domain") {
         setAuthError("โดเมนนี้ยังไม่ได้เพิ่มใน Firebase Auth > Authorized domains");
-        return;
+        return false;
       }
-      setAuthError("เข้าสู่ระบบไม่สำเร็จ กรุณาลองใหม่");
+      setAuthError(`เข้าสู่ระบบไม่สำเร็จ (${code || "popup-error"})`);
+      return false;
     }
   };
 
@@ -104,6 +126,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         firebaseConfigured: configured,
         authError,
         signInWithGoogle,
+        signInWithGoogleIdToken,
         signOutUser,
       }}
     >
