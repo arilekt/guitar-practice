@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import {
   ArrowLeft,
+  ArrowDown,
+  ArrowUp,
   Play,
   Pause,
   RotateCcw,
@@ -14,8 +16,11 @@ import {
   Mic2,
   Sliders,
   Radio,
+  Sparkles,
+  Loader2,
+  Undo2,
 } from "lucide-react";
-import type { ParsedLine, Song, StrumPatternId, TrackMode } from "@/types/studio";
+import type { ChordEvent, ParsedLine, Song, StrumPatternId, TrackMode } from "@/types/studio";
 import { parseChordSheet } from "@/lib/chord-parser";
 import { getSoloTrackForSong } from "@/lib/tab-presets";
 import {
@@ -29,7 +34,8 @@ import {
   strokeSymbol,
   type StrumStroke,
 } from "@/lib/strum-patterns";
-import { saveBackingTrack } from "@/lib/local-db";
+import { saveBackingTrack, updateSong } from "@/lib/local-db";
+import { autoAlignChordsFromBlob } from "@/lib/audio/chord-aligner";
 import { resolveSongMedia } from "@/lib/cloud-songs";
 import { withBasePath } from "@/lib/asset-path";
 import {
@@ -124,6 +130,11 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const activeLineContainerRef = useRef<HTMLDivElement | null>(null);
 
   const engineRef = useRef<BackingAudioEngine | null>(null);
+  const backingBlobRef = useRef<Blob | null>(null);
+  const [syncedEventsOverride, setSyncedEventsOverride] = useState<ChordEvent[] | null>(null);
+  const [prevEventsBeforeAutoSync, setPrevEventsBeforeAutoSync] = useState<ChordEvent[] | null>(null);
+  const [autoSyncing, setAutoSyncing] = useState(false);
+  const [autoSyncBadge, setAutoSyncBadge] = useState<string | null>(null);
   const virtualRafRef = useRef<number | null>(null);
   const virtualStartRef = useRef(0);
   const virtualBaseMsRef = useRef(0);
@@ -134,8 +145,13 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const lastGhostRef = useRef(false);
 
   const parsed = useMemo(
-    () => parseChordSheet(song.rawChordText, song.bpm, song.chordEvents),
-    [song.rawChordText, song.bpm, song.chordEvents]
+    () =>
+      parseChordSheet(
+        song.rawChordText,
+        song.bpm,
+        syncedEventsOverride ?? song.chordEvents
+      ),
+    [song.rawChordText, song.bpm, song.chordEvents, syncedEventsOverride]
   );
 
   const soloTabEvents = useMemo(
@@ -289,12 +305,12 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         setShowNextGhost(ghost);
       }
 
-      // 5. Update 60fps lyric highlight sweep sequentially across segments (left-to-right, NEVER multiple spans at once!)
+      // 5. Update 60fps lyric highlight sweep sequentially across segments (skip redundant DOM writes)
       const curEv = events[evIdx];
       if (curEv) {
         const timing = lineTimings.get(curEv.lineIndex);
-        const spans = activeSweepSpanRefs.current.filter(Boolean) as HTMLSpanElement[];
-        if (timing && spans.length > 0) {
+        const rawSpans = activeSweepSpanRefs.current;
+        if (timing && rawSpans.length > 0) {
           const linePct =
             ms >= timing.endMs
               ? 1
@@ -302,22 +318,38 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
               ? 0
               : (ms - timing.startMs) / Math.max(1, timing.endMs - timing.startMs);
 
-          // Weight each segment by its text length so sweep speed is uniform across the entire line
-          const weights = spans.map((el) => Math.max(1, (el.textContent ?? "").trim().length));
-          const totalWeight = weights.reduce((a, b) => a + b, 0);
-          let acc = 0;
+          let totalWeight = 0;
+          for (let i = 0; i < rawSpans.length; i++) {
+            const el = rawSpans[i];
+            if (!el) continue;
+            const cached = Number(el.dataset.w);
+            const w = cached > 0 ? cached : Math.max(1, (el.textContent ?? "").trim().length);
+            if (!cached) el.dataset.w = String(w);
+            totalWeight += w;
+          }
 
-          for (let i = 0; i < spans.length; i++) {
-            const segStart = acc / totalWeight;
-            acc += weights[i];
-            const segEnd = acc / totalWeight;
-            const segPct =
-              linePct >= segEnd
-                ? 100
-                : linePct <= segStart
-                ? 0
-                : ((linePct - segStart) / Math.max(0.0001, segEnd - segStart)) * 100;
-            spans[i].style.backgroundImage = `linear-gradient(90deg, #fbbf24 0%, #fbbf24 ${segPct.toFixed(1)}%, #f5f5f4 ${segPct.toFixed(1)}%, #f5f5f4 100%)`;
+          if (totalWeight > 0) {
+            let acc = 0;
+            for (let i = 0; i < rawSpans.length; i++) {
+              const el = rawSpans[i];
+              if (!el) continue;
+              const w = Number(el.dataset.w) || 1;
+              const segStart = acc / totalWeight;
+              acc += w;
+              const segEnd = acc / totalWeight;
+              const segPct =
+                linePct >= segEnd
+                  ? 100
+                  : linePct <= segStart
+                  ? 0
+                  : ((linePct - segStart) / Math.max(0.0001, segEnd - segStart)) * 100;
+              const rounded = Math.round(segPct * 2) / 2; // 0.5% precision avoids needless repaints
+              const prevPct = el.dataset.p;
+              if (prevPct !== String(rounded)) {
+                el.dataset.p = String(rounded);
+                el.style.backgroundImage = `linear-gradient(90deg, #fbbf24 0%, #fbbf24 ${rounded}%, #f5f5f4 ${rounded}%, #f5f5f4 100%)`;
+              }
+            }
           }
         }
       }
@@ -399,6 +431,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
       if (cancelled) return;
       if (backingBlob) {
+        backingBlobRef.current = backingBlob;
         setHasLocalBacking(true);
         setAudioMixMode("backing"); // MP3 is loaded -> play backing by default
         const dur = await engine.loadBackingBlob(backingBlob);
@@ -634,6 +667,41 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       return;
     }
     handleSeekMs(timestampMs);
+  };
+
+  const handleAutoSyncInStudio = async () => {
+    const blob = backingBlobRef.current;
+    if (!blob || autoSyncing || events.length === 0) return;
+    setAutoSyncing(true);
+    setAutoSyncBadge("กำลังวิเคราะห์เสียง...");
+    await new Promise((r) => setTimeout(r, 20));
+    try {
+      setPrevEventsBeforeAutoSync(events.map((e) => ({ ...e })));
+      const result = await autoAlignChordsFromBlob(blob, events, song.bpm);
+      setSyncedEventsOverride(result.events);
+      setStrumPatternId(result.detectedStrumPatternId);
+      setCustomSteps(result.detectedStrumSteps);
+      await updateSong(song.id, {
+        chordEvents: result.events,
+        strumPattern: result.detectedStrumPatternId,
+      }).catch(() => undefined);
+      const capoText =
+        result.detectedCapoShift > 0 ? ` · Capo +${result.detectedCapoShift}` : "";
+      setAutoSyncBadge(`ซิงก์แล้ว ~${result.confidencePct}%${capoText}`);
+    } catch {
+      setAutoSyncBadge("ซิงก์ไม่สำเร็จ");
+    } finally {
+      setAutoSyncing(false);
+    }
+  };
+
+  const handleUndoAutoSync = async () => {
+    if (!prevEventsBeforeAutoSync) return;
+    setSyncedEventsOverride(prevEventsBeforeAutoSync);
+    setCustomSteps(null);
+    await updateSong(song.id, { chordEvents: prevEventsBeforeAutoSync }).catch(() => undefined);
+    setPrevEventsBeforeAutoSync(null);
+    setAutoSyncBadge(null);
   };
 
   return (
@@ -996,18 +1064,19 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             }
             allTabEvents={soloTabEvents}
             tabTrackRef={tabTrackRef}
+            bpm={song.bpm}
             onSeekTabMs={handleSeekMs}
           />
 
-          {/* Integrated 8-Beat Strum Strip (Chord mode only) */}
+          {/* Compact 8-Beat Strum Strip & Manual Strum Controls */}
           {!(
             trackMode === "solo" ||
             (trackMode === "auto" && activeTabIdx >= 0)
           ) && (
-            <div className="pt-1 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="text-zinc-400">จังหวะดีด</span>
+            <div className="pt-0.5 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-zinc-500">จังหวะดีด</span>
                   <select
                     value={strumPatternId}
                     onChange={(e) => {
@@ -1015,7 +1084,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                       setCustomSteps(null);
                     }}
                     aria-label="เลือกจังหวะดีด"
-                    className="cursor-pointer rounded-md border border-white/10 bg-[#0e1013] px-2.5 py-1 text-xs font-medium text-stone-200 focus:border-amber-500 focus:outline-none"
+                    className="cursor-pointer rounded border border-white/10 bg-[#0e1013] px-2 py-0.5 text-[11px] font-medium text-stone-200 focus:border-amber-500 focus:outline-none"
                   >
                     {Object.values(STRUM_PATTERNS).map((p) => (
                       <option key={p.id} value={p.id}>
@@ -1027,24 +1096,59 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                     <button
                       type="button"
                       onClick={() => setCustomSteps(null)}
-                      className="cursor-pointer text-[11px] text-amber-400 hover:underline"
+                      className="cursor-pointer text-[10px] text-amber-400 hover:underline"
                     >
                       รีเซ็ต
                     </button>
                   )}
                 </div>
-                <span className="font-mono text-zinc-400">
-                  {isPlaying
-                    ? activeSteps[currentStepIdx] === "D"
-                      ? "↓ ดีดลง"
-                      : activeSteps[currentStepIdx] === "U"
-                      ? "↑ ดีดขึ้น"
-                      : "• พัก"
-                    : "คลิกแต่ละช่องเพื่อปรับ ↓ / ↑ / พัก เองได้"}
-                </span>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-[10px] text-zinc-500 hidden sm:inline">
+                    {isPlaying
+                      ? activeSteps[currentStepIdx] === "D"
+                        ? "↓ ดีดลง"
+                        : activeSteps[currentStepIdx] === "U"
+                        ? "↑ ดีดขึ้น"
+                        : "• พัก"
+                      : "คลิกช่องเพื่อปรับ ↓ / ↑ / พัก"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSweepState((prev) => ({ dir: "down", key: prev.key + 1 }));
+                      void strumChord(
+                        currentChordDef,
+                        "down",
+                        (s) => setLastPluckedString(s),
+                        synthSettingsObj
+                      );
+                    }}
+                    className="cursor-pointer inline-flex items-center gap-1 rounded border border-white/10 bg-[#1b1e24] px-2 py-0.5 text-[11px] font-medium text-stone-200 hover:border-amber-500/40 hover:text-amber-300 transition-colors"
+                  >
+                    <ArrowDown className="h-3 w-3" />
+                    ดีดลง
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSweepState((prev) => ({ dir: "up", key: prev.key + 1 }));
+                      void strumChord(
+                        currentChordDef,
+                        "up",
+                        (s) => setLastPluckedString(s),
+                        synthSettingsObj
+                      );
+                    }}
+                    className="cursor-pointer inline-flex items-center gap-1 rounded border border-white/10 bg-[#1b1e24] px-2 py-0.5 text-[11px] font-medium text-stone-200 hover:border-white/25 hover:text-white transition-colors"
+                  >
+                    <ArrowUp className="h-3 w-3" />
+                    ดีดขึ้น
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-8 gap-1.5">
+              <div className="grid grid-cols-8 gap-1">
                 {activeSteps.map((stroke, idx) => {
                   const active = isPlaying && idx === currentStepIdx;
                   return (
@@ -1053,7 +1157,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                       type="button"
                       onClick={() => handleCycleBeatStep(idx)}
                       title="คลิกเพื่อเปลี่ยนจังหวะ (↓ → ↑ → พัก)"
-                      className={`cursor-pointer flex flex-col items-center rounded-lg py-1.5 font-mono transition-colors duration-75 ${
+                      className={`cursor-pointer flex items-center justify-center gap-1.5 rounded-md py-1 font-mono transition-colors duration-75 ${
                         active
                           ? "bg-emerald-500 text-zinc-950 font-bold"
                           : stroke === "-"
@@ -1061,10 +1165,10 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                           : "bg-[#1b1e24] text-stone-200 border border-white/[0.06] hover:border-amber-500/40"
                       }`}
                     >
-                      <span className="text-base leading-none font-bold">
+                      <span className="text-xs leading-none font-bold">
                         {strokeSymbol(stroke)}
                       </span>
-                      <span className="text-[10px] mt-0.5 opacity-70 tabular-nums">
+                      <span className="text-[10px] opacity-70 tabular-nums">
                         {idx % 2 === 0 ? idx / 2 + 1 : "&"}
                       </span>
                     </button>
@@ -1128,6 +1232,32 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                     ? "Loop A–B"
                     : "A–B"}
                 </button>
+                {hasLocalBacking && events.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={autoSyncing}
+                    onClick={() => void handleAutoSyncInStudio()}
+                    className="cursor-pointer inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition-colors"
+                    title="วิเคราะห์เสียง MP3 (Chroma Alignment) เพื่อซิงก์คอร์ดกับเพลงอัตโนมัติ"
+                  >
+                    {autoSyncing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {autoSyncing ? "กำลังซิงก์..." : autoSyncBadge ?? "Auto-Sync"}
+                  </button>
+                )}
+                {prevEventsBeforeAutoSync && !autoSyncing && (
+                  <button
+                    type="button"
+                    onClick={() => void handleUndoAutoSync()}
+                    className="cursor-pointer inline-flex h-10 items-center gap-1 rounded-lg border border-white/10 bg-[#181b21] px-2.5 text-xs text-zinc-400 hover:text-white transition-colors"
+                    title="ย้อนกลับเวลาคอร์ดก่อน Auto-Sync"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-3 text-xs">

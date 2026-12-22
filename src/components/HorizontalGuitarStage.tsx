@@ -2,7 +2,6 @@
 
 import React, { memo, useEffect, useState } from "react";
 import { motion } from "framer-motion";
-import { ArrowDown, ArrowUp } from "lucide-react";
 import type { ChordDefinition } from "@/lib/chord-db";
 import type { TabEvent } from "@/types/studio";
 import {
@@ -30,6 +29,7 @@ interface HorizontalGuitarStageProps {
   upcomingTabEvents?: TabEvent[];
   allTabEvents?: TabEvent[];
   tabTrackRef?: React.RefObject<HTMLDivElement | null>;
+  bpm?: number;
   onSeekTabMs?: (ms: number) => void;
 }
 
@@ -59,11 +59,197 @@ const TAB_STRINGS = [
   { stringIndex: 0, label: "E", color: "#fb923c" },
 ];
 
-const NECK_LEFT_X = 84;
 const TOP_STRING_Y = 44;
 const STRING_GAP = 25;
 const stringY = (s: number) => TOP_STRING_Y + s * STRING_GAP; // 44 .. 169
 const INLAY_FRETS = new Set([3, 5, 7, 9, 12, 15]);
+
+/** Compact horizontal chord diagram matching the main guitar orientation (nut on right, strings 6->1 top->bottom) */
+function MiniHorizontalChordDiagram({
+  chord,
+  anchorFingers,
+  synthSettings,
+}: {
+  chord: ChordDefinition;
+  anchorFingers?: Set<string>;
+  synthSettings?: Partial<GuitarSynthSettings>;
+}) {
+  const numFrets = 5;
+  const startFret = Math.max(1, chord.baseFret || 1);
+  const leftX = 12;
+  const fretW = 36;
+  const nutX = leftX + numFrets * fretW; // 192
+  const topY = 24;
+  const gap = 16;
+  const sY = (s: number) => topY + s * gap; // 24..104
+  const fCenterX = (absFret: number) => {
+    const rel = absFret - startFret + 1;
+    return nutX - (rel - 0.5) * fretW;
+  };
+
+  return (
+    <svg
+      viewBox="0 0 228 118"
+      className="w-full h-auto select-none block cursor-pointer"
+      role="img"
+      aria-label={`Horizontal chord diagram for ${chord.name}`}
+      onClick={() => void strumChord(chord, "down", undefined, synthSettings)}
+    >
+      <title>คลิกเพื่อฟังเสียงคอร์ด {chord.name}</title>
+      {/* Rosewood mini board */}
+      <rect
+        x={leftX}
+        y={topY - 8}
+        width={nutX - leftX}
+        height={gap * 5 + 16}
+        rx={3}
+        fill="#2b1b13"
+        stroke="#5a4032"
+        strokeWidth={1.2}
+      />
+
+      {/* Fret bars + Nut + Fret numbers */}
+      {Array.from({ length: numFrets + 1 }).map((_, idx) => {
+        const x = nutX - idx * fretW;
+        const isNut = idx === 0 && startFret === 1;
+        const absFret = startFret + idx - 1;
+        return (
+          <g key={`mf-${idx}`}>
+            {isNut ? (
+              <rect x={x - 2} y={topY - 8} width={5} height={gap * 5 + 16} rx={1} fill="#efe9dc" />
+            ) : (
+              <rect
+                x={x - 0.8}
+                y={topY - 7}
+                width={1.8}
+                height={gap * 5 + 14}
+                fill="#a1a1aa"
+                fillOpacity={0.75}
+              />
+            )}
+            {idx > 0 && (
+              <text
+                x={fCenterX(absFret)}
+                y={12}
+                textAnchor="middle"
+                fill={INLAY_FRETS.has(absFret) ? "#e4e4e7" : "#71717a"}
+                fontSize={9}
+                fontWeight={INLAY_FRETS.has(absFret) ? 700 : 500}
+                fontFamily="var(--font-mono), monospace"
+              >
+                {absFret}
+              </text>
+            )}
+          </g>
+        );
+      })}
+
+      {/* 6 horizontal strings + open/muted indicators */}
+      {STRING_META.map((meta, s) => {
+        const y = sY(s);
+        const fret = chord.frets[s];
+        const isMuted = fret < 0;
+        const isOpen = fret === 0;
+        return (
+          <g key={`ms-${s}`}>
+            <line
+              x1={leftX}
+              y1={y}
+              x2={nutX}
+              y2={y}
+              stroke={isMuted ? "rgba(161,161,170,0.22)" : "#d4d4d8"}
+              strokeWidth={Math.max(0.85, meta.thickness * 0.6)}
+            />
+            {isMuted ? (
+              <text
+                x={nutX + 14}
+                y={y + 3.5}
+                textAnchor="middle"
+                fill="#ef4444"
+                fontSize={10}
+                fontWeight={700}
+                fontFamily="var(--font-mono), monospace"
+              >
+                ×
+              </text>
+            ) : isOpen ? (
+              <circle
+                cx={nutX + 14}
+                cy={y}
+                r={3.5}
+                fill="none"
+                stroke="#10b981"
+                strokeWidth={1.6}
+              />
+            ) : (
+              <circle cx={nutX + 14} cy={y} r={1.8} fill="#52525b" />
+            )}
+          </g>
+        );
+      })}
+
+      {/* Barres */}
+      {chord.barres?.map((b, idx) => {
+        if (b.fret < startFret || b.fret >= startFret + numFrets) return null;
+        const x = fCenterX(b.fret);
+        const yTop = Math.min(sY(b.fromString), sY(b.toString));
+        const yBot = Math.max(sY(b.fromString), sY(b.toString));
+        const fColor = FINGER_COLORS[b.finger] ?? FINGER_COLORS[1];
+        return (
+          <rect
+            key={`mb-${idx}`}
+            x={x - 6.5}
+            y={yTop - 6.5}
+            width={13}
+            height={yBot - yTop + 13}
+            rx={6.5}
+            fill={fColor.fill}
+            fillOpacity={0.48}
+          />
+        );
+      })}
+
+      {/* Finger Dots */}
+      {chord.frets.map((fret, s) => {
+        const finger = chord.fingers[s];
+        if (fret < startFret || fret >= startFret + numFrets || finger < 1 || finger > 4) {
+          return null;
+        }
+        const cx = fCenterX(fret);
+        const cy = sY(s);
+        const fColor = FINGER_COLORS[finger] ?? FINGER_COLORS[1];
+        const isAnchor = anchorFingers?.has(`${s}-${fret}-${finger}`) ?? false;
+        return (
+          <g key={`md-${s}`}>
+            {isAnchor && (
+              <circle
+                cx={cx}
+                cy={cy}
+                r={8.5}
+                fill="none"
+                stroke="#10b981"
+                strokeWidth={1.5}
+                strokeDasharray="2.5 2"
+              />
+            )}
+            <circle cx={cx} cy={cy} r={6.5} fill={fColor.fill} stroke="#fafaf9" strokeWidth={1.2} />
+            <text
+              x={cx}
+              y={cy + 3}
+              textAnchor="middle"
+              fill="#ffffff"
+              fontSize={8}
+              fontWeight={700}
+              fontFamily="var(--font-mono), monospace"
+            >
+              {finger}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
 
 export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
   mode,
@@ -80,13 +266,10 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
   upcomingTabEvents = [],
   allTabEvents = [],
   tabTrackRef,
+  bpm = 97,
   onSeekTabMs,
 }: HorizontalGuitarStageProps) {
   const [activeStringIdx, setActiveStringIdx] = useState<number | null>(null);
-  const [localSweep, setLocalSweep] = useState<{
-    dir: "down" | "up";
-    key: number;
-  } | null>(null);
 
   useEffect(() => {
     if (lastPluckedString === null) return;
@@ -95,15 +278,11 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
     return () => clearTimeout(t);
   }, [lastPluckedString, strumSweepKey]);
 
-  const activeSweep =
-    strumSweepDirection !== null
-      ? { dir: strumSweepDirection, key: strumSweepKey }
-      : localSweep;
-
-  // Chord mode: 7 wide frets (1..7). Solo mode: STATIC 15 frets (1..15) — NEVER jumps or shifts!
+  // Chord mode: 7 wide frets (1..7) with left strum-arrow lane. Solo mode: STATIC 15 frets (1..15).
+  const neckLeftX = mode === "chord" ? 62 : 12;
   const numFrets = mode === "solo" ? 15 : 7;
-  const fretW = mode === "solo" ? 36.4 : 78;
-  const nutX = NECK_LEFT_X + numFrets * fretW; // 630 in both modes!
+  const fretW = mode === "solo" ? 42.5 : 84;
+  const nutX = neckLeftX + numFrets * fretW; // ~650 in both modes!
   const fretCenterX = (absFret: number) => nutX - (absFret - 0.5) * fretW;
 
   const triggerManualPluck = (s: number) => {
@@ -120,20 +299,6 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
     setActiveStringIdx(s);
     setTimeout(() => setActiveStringIdx(null), 180);
     void playGuitarString(s, fret, 0, 0.78, synthSettings);
-  };
-
-  const triggerManualStrum = (dir: "down" | "up") => {
-    setLocalSweep((prev) => ({ dir, key: (prev?.key ?? 0) + 1 }));
-    setTimeout(() => setLocalSweep(null), 260);
-    void strumChord(
-      currentChord,
-      dir,
-      (s) => {
-        setActiveStringIdx(s);
-        setTimeout(() => setActiveStringIdx(null), 150);
-      },
-      synthSettings
-    );
   };
 
   const fingerDots: Array<{
@@ -164,109 +329,74 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
     }
   }
 
-  // Solo mode: continuous 3-step sequence path on the static 15-fret neck (NOW -> +1 -> +2)
-  const soloSequencePoints: Array<{
-    step: number;
-    cx: number;
-    cy: number;
-    fret: number;
-    stringIndex: number;
-  }> = [];
+  // Solo mode: clean next-note preview (+1) on the static 15-fret neck
+  const nextSoloEvent =
+    mode === "solo"
+      ? upcomingTabEvents.find((ev) => ev.id !== activeTabEvent?.id) ?? null
+      : null;
 
-  if (mode === "solo" && upcomingTabEvents.length > 0) {
-    upcomingTabEvents.slice(0, 3).forEach((ev, stepIdx) => {
-      const fretted = ev.notes.filter((n) => n.fret > 0 && n.fret <= numFrets);
-      if (fretted.length > 0) {
-        const lead = fretted[fretted.length - 1];
-        soloSequencePoints.push({
-          step: stepIdx,
-          cx: fretCenterX(lead.fret),
-          cy: stringY(lead.stringIndex),
-          fret: lead.fret,
-          stringIndex: lead.stringIndex,
-        });
-      }
-    });
-  }
+  // Bar / measure grid for the scrolling TAB staff (4 beats per bar)
+  const barDurationMs = (60000 / Math.max(40, bpm)) * 4;
+  const maxTabMs =
+    allTabEvents.length > 0
+      ? allTabEvents[allTabEvents.length - 1].timestampMs + barDurationMs
+      : barDurationMs * 4;
+  const totalBars = Math.max(1, Math.ceil(maxTabMs / barDurationMs));
+  const currentBar = activeTabEvent
+    ? Math.min(totalBars, Math.floor(activeTabEvent.timestampMs / barDurationMs) + 1)
+    : 1;
+
+  const formatTechnique = (tech?: string) => {
+    if (!tech) return "";
+    if (tech === "h") return "H";
+    if (tech === "p") return "P";
+    if (tech === "b") return "B";
+    return tech;
+  };
 
   return (
-    <div className="space-y-2">
-      {/* Chord / Solo Stage Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {mode === "solo" ? (
+    <div className="space-y-2.5">
+      {/* Solo Stage Header (Chord mode moved into right-side chord panel to eliminate clutter) */}
+      {mode === "solo" && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-baseline gap-3">
-            <span className="rounded-md bg-amber-500/15 px-2.5 py-1 font-mono text-xs font-semibold text-amber-400">
+            <span className="rounded-md bg-rose-500/15 px-2.5 py-1 font-mono text-xs font-semibold text-rose-400">
               SOLO / TAB
             </span>
             <span className="text-xl font-semibold tracking-tight text-stone-100">
               {activeTabEvent?.section ?? "รอเข้าช่วงโซโล่"}
             </span>
-            <span className="font-mono text-xs text-zinc-400">
-              Fret 1–15 (คอกีตาร์นิ่ง ไม่กระโดด)
+            <span className="rounded bg-white/[0.06] px-2 py-0.5 font-mono text-xs text-zinc-300 tabular-nums">
+              Bar {currentBar} / {totalBars}
+            </span>
+            <span className="font-mono text-xs text-zinc-500">
+              {bpm} BPM · Fret 1–15
             </span>
           </div>
-        ) : (
-          <div className="flex flex-wrap items-baseline gap-5">
-            <div className="hidden sm:flex items-baseline gap-2 text-zinc-500">
-              <span className="text-xs">ก่อนหน้า</span>
-              <span className="font-mono text-base font-medium text-zinc-400">
-                {prevChord ? prevChord.name : "—"}
-              </span>
-            </div>
-
-            <div className="flex items-baseline gap-3">
-              <span className="font-mono text-3xl sm:text-4xl font-bold tracking-tight text-amber-400 leading-none">
-                {currentChord.name}
-              </span>
-              {anchorFingers.size > 0 && nextChord && (
-                <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-400">
-                  ค้างนิ้วไป {nextChord.name}
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-baseline gap-2">
-              <span className="text-xs text-zinc-500">ถัดไป</span>
-              <span className="font-mono text-xl font-semibold text-stone-200">
-                {nextChord ? nextChord.name : "—"}
-              </span>
-            </div>
+          <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-400">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-full bg-rose-500 ring-1 ring-white" />
+              NOW
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-full border border-dashed border-rose-300" />
+              +1 ถัดไป
+            </span>
           </div>
-        )}
+        </div>
+      )}
 
-        {mode === "chord" && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => triggerManualStrum("down")}
-              className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1b1e24] px-3 py-2 text-xs font-medium text-stone-200 hover:border-amber-500/40 hover:text-amber-300 transition-colors"
-            >
-              <ArrowDown className="h-3.5 w-3.5" />
-              ดีดลง
-            </button>
-            <button
-              type="button"
-              onClick={() => triggerManualStrum("up")}
-              className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1b1e24] px-3 py-2 text-xs font-medium text-stone-200 hover:border-white/25 hover:text-white transition-colors"
-            >
-              <ArrowUp className="h-3.5 w-3.5" />
-              ดีดขึ้น
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* SOLO MODE: Smooth 60fps Continuous Scrolling TAB Highway (placed ABOVE neck for instant reading!) */}
+      {/* SOLO MODE: Smooth 60fps Continuous Scrolling TAB Staff (clean dark notation + bar lines) */}
       {mode === "solo" && (
-        <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] overflow-hidden">
-          <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#131519] px-3.5 py-1.5 text-[11px] text-zinc-400">
-            <span>แถบ TAB ไหลต่อเนื่อง (ดีดเมื่อโน้ตวิ่งชนเส้นเหลือง)</span>
+        <div className="rounded-xl border border-white/[0.08] bg-[#0b0d11] overflow-hidden">
+          <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#12141a] px-3.5 py-1.5 text-[11px] text-zinc-400">
+            <span>แถบ TAB ไหลต่อเนื่อง (ดีดเมื่อโน้ตชนเส้นแดง)</span>
             <span className="font-mono text-zinc-500">คลิกที่โน้ตเพื่อข้ามไปจุดนั้น</span>
           </div>
 
-          <div className="relative h-[138px] select-none overflow-hidden">
+          <div className="relative h-[142px] select-none overflow-hidden">
             {/* Fixed Left String Labels (e B G D A E) */}
-            <div className="absolute inset-y-0 left-0 z-20 flex w-9 flex-col justify-between bg-[#131519]/95 border-r border-white/10 py-3 text-center font-mono text-xs font-bold">
+            <div className="absolute inset-y-0 left-0 z-20 flex w-9 flex-col justify-between bg-[#12141a]/95 border-r border-white/10 py-3.5 text-center font-mono text-xs font-bold">
               {TAB_STRINGS.map((st) => (
                 <span key={st.label} style={{ color: st.color }}>
                   {st.label}
@@ -274,60 +404,126 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
               ))}
             </div>
 
-            {/* 6 Static Horizontal TAB Lines */}
-            <div className="pointer-events-none absolute inset-y-0 left-9 right-0 flex flex-col justify-between py-[19px]">
+            {/* 6 Static Horizontal TAB Staff Lines */}
+            <div className="pointer-events-none absolute inset-y-0 left-9 right-0 flex flex-col justify-between py-[21px]">
               {TAB_STRINGS.map((st) => (
                 <div
                   key={st.label}
-                  className="h-px w-full bg-white/[0.12]"
+                  className="h-px w-full bg-white/[0.15]"
                 />
               ))}
             </div>
 
-            {/* Fixed Vertical Playhead Line */}
+            {/* Fixed Vertical Crimson Playhead Beam */}
             <div
-              className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.8)]"
+              className="pointer-events-none absolute inset-y-0 z-10 w-[2px] bg-rose-500 shadow-[0_0_14px_rgba(244,63,94,0.95)]"
               style={{ left: `${TAB_PLAYHEAD_X}px` }}
             >
-              <div className="absolute -top-0.5 -left-[5px] h-2.5 w-3 rounded-b-sm bg-amber-400" />
+              <div className="absolute -top-0.5 -left-[5px] h-2.5 w-3 rounded-b-sm bg-rose-500" />
             </div>
 
-            {/* 60fps DOM-translated Continuous Note Track */}
+            {/* 60fps DOM-translated Continuous Note & Bar Track */}
             <div
               ref={tabTrackRef}
               className="absolute inset-y-0 left-0 will-change-transform"
               style={{ transform: "translate3d(0px, 0, 0)" }}
             >
-              {allTabEvents.map((ev) => {
+              {/* Measure / Bar Lines */}
+              {Array.from({ length: totalBars }).map((_, bIdx) => {
+                const barX = TAB_PLAYHEAD_X + bIdx * barDurationMs * TAB_PX_PER_MS;
+                return (
+                  <div
+                    key={`bar-${bIdx}`}
+                    className="pointer-events-none absolute top-[21px] bottom-[21px] w-px bg-white/[0.18]"
+                    style={{ left: `${barX}px` }}
+                  >
+                    <span className="absolute -top-4 left-1 font-mono text-[9px] text-zinc-500 tabular-nums">
+                      {bIdx + 1}
+                    </span>
+                  </div>
+                );
+              })}
+
+              {/* TAB Notes + Technique Badges */}
+              {allTabEvents.map((ev, evIdx) => {
                 const x = TAB_PLAYHEAD_X + ev.timestampMs * TAB_PX_PER_MS;
                 const isCurrent = activeTabEvent?.id === ev.id;
+                const prevEv = evIdx > 0 ? allTabEvents[evIdx - 1] : null;
                 return (
                   <React.Fragment key={ev.id}>
                     {ev.notes.map((n, nIdx) => {
                       // Map stringIndex (5=e top .. 0=E bottom) to vertical row (0..5)
                       const row = 5 - n.stringIndex;
-                      const topPx = 19 + row * 26;
-                      const stMeta = TAB_STRINGS[row];
+                      const topPx = 21 + row * 20;
+                      const techLabel = formatTechnique(n.technique);
+                      const prevSameString =
+                        n.technique && prevEv
+                          ? prevEv.notes.find((pn) => pn.stringIndex === n.stringIndex)
+                          : null;
+                      const prevX =
+                        prevSameString && prevEv
+                          ? TAB_PLAYHEAD_X + prevEv.timestampMs * TAB_PX_PER_MS
+                          : null;
+                      const arcWidth = prevX !== null ? Math.max(12, x - prevX) : 0;
+
                       return (
-                        <button
-                          key={`${ev.id}-${nIdx}`}
-                          type="button"
-                          onClick={() => onSeekTabMs?.(ev.timestampMs)}
-                          style={{
-                            left: `${x}px`,
-                            top: `${topPx}px`,
-                            borderColor: isCurrent ? "#fbbf24" : stMeta.color,
-                            backgroundColor: isCurrent ? "#f59e0b" : "#181b21",
-                            color: isCurrent ? "#0b0c0e" : "#f5f5f4",
-                          }}
-                          className={`cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 flex h-6 min-w-[26px] items-center justify-center rounded-md border px-1 font-mono text-xs font-bold tabular-nums transition-transform ${
-                            isCurrent ? "scale-125 z-10 shadow-md" : "hover:scale-110"
-                          }`}
-                          title={`${ev.section} · สาย ${6 - n.stringIndex} เฟรต ${n.fret}`}
-                        >
-                          {n.fret}
-                          {n.technique ?? ""}
-                        </button>
+                        <React.Fragment key={`${ev.id}-${nIdx}`}>
+                          {prevX !== null && arcWidth > 12 && arcWidth < 160 && (
+                            <svg
+                              className="pointer-events-none absolute overflow-visible"
+                              style={{
+                                left: `${prevX}px`,
+                                top: `${topPx - 14}px`,
+                                width: `${arcWidth}px`,
+                                height: "14px",
+                              }}
+                            >
+                              {n.technique === "/" || n.technique === "\\" ? (
+                                <line
+                                  x1={10}
+                                  y1={n.technique === "/" ? 12 : 4}
+                                  x2={arcWidth - 10}
+                                  y2={n.technique === "/" ? 4 : 12}
+                                  stroke={isCurrent ? "#fb7185" : "rgba(255,255,255,0.45)"}
+                                  strokeWidth={1.4}
+                                />
+                              ) : (
+                                <path
+                                  d={`M 8 11 Q ${arcWidth / 2} 0 ${arcWidth - 8} 11`}
+                                  fill="none"
+                                  stroke={isCurrent ? "#fb7185" : "rgba(255,255,255,0.45)"}
+                                  strokeWidth={1.3}
+                                />
+                              )}
+                            </svg>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => onSeekTabMs?.(ev.timestampMs)}
+                            style={{
+                              left: `${x}px`,
+                              top: `${topPx}px`,
+                            }}
+                            className={`cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 flex h-[22px] min-w-[22px] items-center justify-center rounded-full px-1 font-mono text-[12px] font-bold tabular-nums transition-transform ${
+                              isCurrent
+                                ? "z-10 scale-125 bg-rose-500 text-white ring-2 ring-rose-300/80 shadow-[0_0_12px_rgba(244,63,94,0.9)]"
+                                : "bg-[#0b0d11]/95 text-stone-100 hover:scale-110 hover:text-rose-300"
+                            }`}
+                            title={`${ev.section} · สาย ${6 - n.stringIndex} เฟรต ${n.fret}`}
+                          >
+                            {n.fret}
+                            {techLabel && (
+                              <span
+                                className={`ml-0.5 text-[9px] font-semibold ${
+                                  isCurrent ? "text-rose-100" : "text-rose-400"
+                                }`}
+                              >
+                                {techLabel}
+                              </span>
+                            )}
+                          </button>
+                        </React.Fragment>
                       );
                     })}
                   </React.Fragment>
@@ -338,127 +534,135 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
         </div>
       )}
 
-      {/* Recessed Rosewood Electric Guitar Neck Bay (compact for iPad/laptop single-screen fit) */}
-      <div className="rounded-xl border border-white/[0.07] bg-[#0e1013] px-2.5 py-2">
-        <svg
-          viewBox="0 0 750 206"
-          className="w-full max-w-[660px] max-h-[168px] mx-auto h-auto select-none block"
-          role="img"
-          aria-label={`Electric guitar fretboard for ${mode === "solo" ? "Solo TAB" : currentChord.name}`}
-        >
+      {/* Main Guitar Stage: Full-Width Expanded Fretboard + Right-Side Next/Prev Horizontal Chord Panel */}
+      <div
+        className={
+          mode === "chord"
+            ? "grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_248px] xl:grid-cols-[minmax(0,1fr)_268px] gap-2.5 items-stretch"
+            : ""
+        }
+      >
+        {/* Recessed Rosewood Electric Guitar Neck Bay (Expanded large & clean) */}
+        <div className="rounded-xl border border-white/[0.07] bg-[#0e1013] px-2.5 py-2 flex flex-col justify-center">
+          <svg
+            viewBox="0 0 772 206"
+            className={`w-full mx-auto h-auto select-none block ${
+              mode === "solo" ? "max-h-[260px]" : "max-h-[305px]"
+            }`}
+            role="img"
+            aria-label={`Electric guitar fretboard for ${mode === "solo" ? "Solo TAB" : currentChord.name}`}
+          >
           <defs>
             <linearGradient id="rosewoodNeck" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#3b261b" />
               <stop offset="48%" stopColor="#261710" />
               <stop offset="100%" stopColor="#321f16" />
             </linearGradient>
+            <linearGradient id="pearlInlay" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#f5f1e6" stopOpacity="0.88" />
+              <stop offset="45%" stopColor="#d8d3c5" stopOpacity="0.72" />
+              <stop offset="100%" stopColor="#f8f6f0" stopOpacity="0.85" />
+            </linearGradient>
+            <radialGradient id="soloSparkGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="#fda4af" stopOpacity="0.95" />
+              <stop offset="45%" stopColor="#f43f5e" stopOpacity="0.55" />
+              <stop offset="100%" stopColor="#ef4444" stopOpacity="0" />
+            </radialGradient>
           </defs>
 
-          {/* LEFT: Strum Direction Indicator (Chord mode) or Sequence Legend (Solo mode) */}
-          <g>
-            <rect
-              x={8}
-              y={30}
-              width={60}
-              height={153}
-              rx={10}
-              fill="#131519"
-              stroke="rgba(255,255,255,0.08)"
-              strokeWidth={1.2}
-            />
-            {mode === "chord" ? (
-              <>
-                <g opacity={activeSweep?.dir === "down" ? 1 : 0.2}>
-                  <path
-                    d="M 38 52 L 38 90 M 28 80 L 38 92 L 48 80"
-                    fill="none"
-                    stroke={activeSweep?.dir === "down" ? "#10b981" : "#a1a1aa"}
-                    strokeWidth={3.5}
+          {/* LEFT: Single Bold Strum Direction Arrow (Chord mode only, GPU-lightweight no SVG blur filter) */}
+          {mode === "chord" && (
+            <g>
+              <rect
+                x={8}
+                y={30}
+                width={44}
+                height={153}
+                rx={10}
+                fill="#12141a"
+                stroke="rgba(255,255,255,0.07)"
+                strokeWidth={1.1}
+              />
+              {strumSweepDirection === "down" ? (
+                <motion.g
+                  key={`arrow-down-${strumSweepKey}`}
+                  initial={{ y: -12, opacity: 0.4 }}
+                  animate={{ y: 0, opacity: 1 }}
+                  transition={{ duration: 0.14, ease: "easeOut" }}
+                >
+                  <line
+                    x1={30}
+                    y1={44}
+                    x2={30}
+                    y2={156}
+                    stroke="#22c55e"
+                    strokeOpacity={0.28}
+                    strokeWidth={13}
                     strokeLinecap="round"
-                    strokeLinejoin="round"
                   />
-                </g>
-                <line
-                  x1={20}
-                  y1={106}
-                  x2={56}
-                  y2={106}
-                  stroke="rgba(255,255,255,0.08)"
-                  strokeWidth={1}
-                />
-                <g opacity={activeSweep?.dir === "up" ? 1 : 0.2}>
-                  <path
-                    d="M 38 160 L 38 122 M 28 132 L 38 120 L 48 132"
-                    fill="none"
-                    stroke={activeSweep?.dir === "up" ? "#10b981" : "#a1a1aa"}
-                    strokeWidth={3.5}
+                  <line
+                    x1={30}
+                    y1={44}
+                    x2={30}
+                    y2={156}
+                    stroke="#22c55e"
+                    strokeWidth={5.5}
                     strokeLinecap="round"
-                    strokeLinejoin="round"
                   />
+                  <polygon points="30,174 18,150 42,150" fill="#22c55e" />
+                </motion.g>
+              ) : strumSweepDirection === "up" ? (
+                <motion.g
+                  key={`arrow-up-${strumSweepKey}`}
+                  initial={{ y: 12, opacity: 0.4 }}
+                  animate={{ y: 0, opacity: 1 }}
+                  transition={{ duration: 0.14, ease: "easeOut" }}
+                >
+                  <line
+                    x1={30}
+                    y1={169}
+                    x2={30}
+                    y2={57}
+                    stroke="#22c55e"
+                    strokeOpacity={0.28}
+                    strokeWidth={13}
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1={30}
+                    y1={169}
+                    x2={30}
+                    y2={57}
+                    stroke="#22c55e"
+                    strokeWidth={5.5}
+                    strokeLinecap="round"
+                  />
+                  <polygon points="30,39 18,63 42,63" fill="#22c55e" />
+                </motion.g>
+              ) : (
+                <g opacity={0.22}>
+                  <line
+                    x1={30}
+                    y1={56}
+                    x2={30}
+                    y2={152}
+                    stroke="#a1a1aa"
+                    strokeWidth={3}
+                    strokeLinecap="round"
+                    strokeDasharray="4 4"
+                  />
+                  <polygon points="30,164 23,149 37,149" fill="#a1a1aa" />
+                  <polygon points="30,44 23,59 37,59" fill="#a1a1aa" />
                 </g>
-              </>
-            ) : (
-              <g>
-                <text
-                  x={38}
-                  y={62}
-                  textAnchor="middle"
-                  fill="#fbbf24"
-                  fontSize={10}
-                  fontWeight={700}
-                  fontFamily="var(--font-mono), monospace"
-                >
-                  SOLO
-                </text>
-                <circle cx={38} cy={90} r={10} fill="#f59e0b" stroke="#fafaf9" strokeWidth={1.5} />
-                <text
-                  x={38}
-                  y={93.5}
-                  textAnchor="middle"
-                  fill="#0b0c0e"
-                  fontSize={9}
-                  fontWeight={800}
-                  fontFamily="var(--font-mono), monospace"
-                >
-                  NOW
-                </text>
-                <line
-                  x1={38}
-                  y1={104}
-                  x2={38}
-                  y2={128}
-                  stroke="#38bdf8"
-                  strokeWidth={1.5}
-                  strokeDasharray="3 2"
-                />
-                <circle
-                  cx={38}
-                  cy={142}
-                  r={9}
-                  fill="#0e1013"
-                  stroke="#38bdf8"
-                  strokeWidth={1.6}
-                />
-                <text
-                  x={38}
-                  y={145.5}
-                  textAnchor="middle"
-                  fill="#38bdf8"
-                  fontSize={9}
-                  fontWeight={700}
-                  fontFamily="var(--font-mono), monospace"
-                >
-                  +1
-                </text>
-              </g>
-            )}
-          </g>
+              )}
+            </g>
+          )}
 
           {/* CENTER: Warm Rosewood Electric Guitar Neck */}
           <rect
-            x={NECK_LEFT_X}
+            x={neckLeftX}
             y={30}
-            width={nutX - NECK_LEFT_X}
+            width={nutX - neckLeftX}
             height={153}
             rx={3}
             fill="url(#rosewoodNeck)"
@@ -466,7 +670,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
             strokeWidth={1.4}
           />
           <line
-            x1={NECK_LEFT_X}
+            x1={neckLeftX}
             y1={32}
             x2={nutX}
             y2={32}
@@ -475,7 +679,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
             strokeWidth={1.5}
           />
           <line
-            x1={NECK_LEFT_X}
+            x1={neckLeftX}
             y1={181}
             x2={nutX}
             y2={181}
@@ -484,29 +688,55 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
             strokeWidth={1.5}
           />
 
-          {/* Pearloid Fret Inlays */}
+          {/* Realistic Pearloid Fret Inlays (Trapezoid / Crown style + Side-Dot Binding Markers) */}
           {Array.from({ length: numFrets }).map((_, i) => {
             const absFret = i + 1;
             if (!INLAY_FRETS.has(absFret)) return null;
             const cx = fretCenterX(absFret);
-            const r = mode === "solo" ? 4.5 : 6.5;
-            if (absFret === 12) {
-              return (
-                <g key={`inlay-${absFret}`}>
-                  <circle cx={cx} cy={80} r={r} fill="#e7e2d3" fillOpacity={0.38} />
-                  <circle cx={cx} cy={133} r={r} fill="#e7e2d3" fillOpacity={0.38} />
-                </g>
-              );
-            }
+            const halfW = mode === "solo" ? Math.min(10.5, fretW * 0.29) : 14;
+            const halfH = absFret === 12 ? 42 : 34;
+            const topInset = mode === "solo" ? 2.2 : 3.2;
+
             return (
-              <circle
-                key={`inlay-${absFret}`}
-                cx={cx}
-                cy={106.5}
-                r={r}
-                fill="#e7e2d3"
-                fillOpacity={0.34}
-              />
+              <g key={`inlay-${absFret}`}>
+                {/* Pearloid trapezoid inlay on the rosewood board */}
+                {absFret === 12 ? (
+                  <>
+                    <polygon
+                      points={`${cx - halfW},${79 - 14} ${cx + halfW},${79 - 11} ${cx + halfW},${79 + 11} ${cx - halfW},${79 + 14}`}
+                      fill="url(#pearlInlay)"
+                      stroke="#ffffff"
+                      strokeOpacity={0.35}
+                      strokeWidth={0.8}
+                    />
+                    <polygon
+                      points={`${cx - halfW},${134 - 14} ${cx + halfW},${134 - 11} ${cx + halfW},${134 + 11} ${cx - halfW},${134 + 14}`}
+                      fill="url(#pearlInlay)"
+                      stroke="#ffffff"
+                      strokeOpacity={0.35}
+                      strokeWidth={0.8}
+                    />
+                  </>
+                ) : (
+                  <polygon
+                    points={`${cx - halfW},${106.5 - halfH} ${cx + halfW},${106.5 - halfH + topInset} ${cx + halfW},${106.5 + halfH - topInset} ${cx - halfW},${106.5 + halfH}`}
+                    fill="url(#pearlInlay)"
+                    stroke="#ffffff"
+                    strokeOpacity={0.35}
+                    strokeWidth={0.8}
+                  />
+                )}
+
+                {/* Real-guitar side-dot markers on the top cream binding edge */}
+                {absFret === 12 ? (
+                  <>
+                    <circle cx={cx - 4.2} cy={32} r={2} fill="#fafaf9" />
+                    <circle cx={cx + 4.2} cy={32} r={2} fill="#fafaf9" />
+                  </>
+                ) : (
+                  <circle cx={cx} cy={32} r={2} fill="#fafaf9" />
+                )}
+              </g>
             );
           })}
 
@@ -559,17 +789,32 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                 )}
 
                 {idx > 0 && (
-                  <text
-                    x={fretCenterX(absFret)}
-                    y={19}
-                    textAnchor="middle"
-                    fill={INLAY_FRETS.has(absFret) ? "#e4e4e7" : "#71717a"}
-                    fontSize={mode === "solo" ? 10 : 11.5}
-                    fontWeight={INLAY_FRETS.has(absFret) ? 700 : 500}
-                    fontFamily="var(--font-mono), monospace"
-                  >
-                    {absFret}
-                  </text>
+                  <>
+                    <text
+                      x={fretCenterX(absFret)}
+                      y={19}
+                      textAnchor="middle"
+                      fill={INLAY_FRETS.has(absFret) ? "#fafaf9" : "#71717a"}
+                      fontSize={mode === "solo" ? 10.5 : 11.5}
+                      fontWeight={INLAY_FRETS.has(absFret) ? 700 : 500}
+                      fontFamily="var(--font-mono), monospace"
+                    >
+                      {absFret}
+                    </text>
+                    {INLAY_FRETS.has(absFret) && (
+                      <text
+                        x={fretCenterX(absFret)}
+                        y={198}
+                        textAnchor="middle"
+                        fill="#a1a1aa"
+                        fontSize={9.5}
+                        fontWeight={600}
+                        fontFamily="var(--font-mono), monospace"
+                      >
+                        {absFret}
+                      </text>
+                    )}
+                  </>
                 )}
               </g>
             );
@@ -577,7 +822,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
 
           {/* RIGHT: 6-in-Line Electric Headstock */}
           <path
-            d={`M ${nutX + 4} 30 L 732 22 Q 742 24 742 34 L 742 170 Q 738 183 722 183 L ${nutX + 4} 183 Z`}
+            d={`M ${nutX + 4} 30 L ${nutX + 102} 22 Q ${nutX + 112} 24 ${nutX + 112} 34 L ${nutX + 112} 170 Q ${nutX + 108} 183 ${nutX + 92} 183 L ${nutX + 4} 183 Z`}
             fill="#14161b"
             stroke="rgba(255,255,255,0.1)"
             strokeWidth={1.3}
@@ -614,28 +859,49 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                 className="cursor-pointer"
               >
                 <rect
-                  x={NECK_LEFT_X}
+                  x={neckLeftX}
                   y={y - 10}
-                  width={nutX - NECK_LEFT_X + 95}
+                  width={nutX - neckLeftX + 95}
                   height={20}
                   fill="transparent"
                 />
 
+                {/* Solo active string glowing crimson guideline (lightweight layered stroke, no SVG blur filter) */}
+                {mode === "solo" && soloNote && (
+                  <line
+                    x1={neckLeftX}
+                    y1={y}
+                    x2={nutX}
+                    y2={y}
+                    stroke="#f43f5e"
+                    strokeOpacity={0.38}
+                    strokeWidth={meta.thickness + 6}
+                  />
+                )}
+
                 <line
-                  x1={NECK_LEFT_X}
+                  x1={neckLeftX}
                   y1={y}
                   x2={nutX}
                   y2={y}
                   stroke={
                     isMuted
                       ? "rgba(161, 161, 170, 0.24)"
+                      : mode === "solo" && soloNote
+                      ? "#fda4af"
                       : isPlucked
                       ? "#f59e0b"
                       : s < 3
                       ? "#d8c8b0"
                       : "#e4e4e7"
                   }
-                  strokeWidth={isPlucked ? meta.thickness + 1 : meta.thickness}
+                  strokeWidth={
+                    mode === "solo" && soloNote
+                      ? meta.thickness + 1.2
+                      : isPlucked
+                      ? meta.thickness + 1
+                      : meta.thickness
+                  }
                 />
 
                 {mode === "chord" && isMuted ? (
@@ -767,87 +1033,35 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
               );
             })}
 
-          {/* SOLO MODE: Static 15-Fret Neck Sequence (NOW -> +1 -> +2) */}
-          {mode === "solo" && soloSequencePoints.length > 1 && (
-            <g>
-              {soloSequencePoints.slice(0, -1).map((pt, idx) => {
-                const next = soloSequencePoints[idx + 1];
-                if (pt.cx === next.cx && pt.cy === next.cy) return null;
-                return (
-                  <line
-                    key={`seq-line-${idx}`}
-                    x1={pt.cx}
-                    y1={pt.cy}
-                    x2={next.cx}
-                    y2={next.cy}
-                    stroke={idx === 0 ? "#38bdf8" : "rgba(56, 189, 248, 0.35)"}
-                    strokeWidth={idx === 0 ? 2 : 1.3}
-                    strokeDasharray="4 3"
-                  />
-                );
-              })}
-            </g>
-          )}
-
+          {/* SOLO MODE: Subtle Upcoming (+1) Preview Ring */}
           {mode === "solo" &&
-            soloSequencePoints
-              .filter((pt) => pt.step > 0)
-              .reverse()
-              .map((pt) => (
-                <g key={`seq-up-${pt.step}`} opacity={pt.step === 1 ? 0.9 : 0.48}>
-                  <circle
-                    cx={pt.cx}
-                    cy={pt.cy}
-                    r={9.5}
-                    fill="#131519"
-                    stroke="#38bdf8"
-                    strokeWidth={pt.step === 1 ? 1.8 : 1.2}
-                  />
-                  <text
-                    x={pt.cx}
-                    y={pt.cy + 3.5}
-                    textAnchor="middle"
-                    fill="#7dd3fc"
-                    fontSize={9.5}
-                    fontWeight={700}
-                    fontFamily="var(--font-mono), monospace"
-                  >
-                    {pt.fret}
-                  </text>
-                </g>
-              ))}
-
-          {mode === "solo" &&
-            activeTabEvent?.notes.map((n, idx) => {
-              if (n.fret <= 0 || n.fret > numFrets) return null;
-              const cx = fretCenterX(n.fret);
+            nextSoloEvent?.notes.map((n, idx) => {
+              if (n.fret < 0 || n.fret > numFrets) return null;
+              const cx = n.fret === 0 ? nutX : fretCenterX(n.fret);
               const cy = stringY(n.stringIndex);
+              const isSameAsActive = activeTabEvent?.notes.some(
+                (an) => an.stringIndex === n.stringIndex && an.fret === n.fret
+              );
+              if (isSameAsActive) return null;
               return (
-                <g key={`solo-dot-${idx}`}>
+                <g key={`solo-next-${nextSoloEvent.id}-${idx}`} opacity={0.78}>
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={14}
-                    fill="none"
-                    stroke="#fbbf24"
-                    strokeOpacity={0.5}
-                    strokeWidth={2}
-                  />
-                  <circle
-                    cx={cx}
-                    cy={cy}
-                    r={10.5}
-                    fill="#f59e0b"
-                    stroke="#fafaf9"
-                    strokeWidth={1.8}
+                    r={9.5}
+                    fill="#12141a"
+                    fillOpacity={0.85}
+                    stroke="#fda4af"
+                    strokeWidth={1.5}
+                    strokeDasharray="3 2"
                   />
                   <text
                     x={cx}
                     y={cy + 3.5}
                     textAnchor="middle"
-                    fill="#0b0c0e"
-                    fontSize={10}
-                    fontWeight={800}
+                    fill="#fda4af"
+                    fontSize={9.5}
+                    fontWeight={700}
                     fontFamily="var(--font-mono), monospace"
                   >
                     {n.fret}
@@ -855,23 +1069,178 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                 </g>
               );
             })}
+
+          {/* SOLO MODE: Glowing Crimson Active Note Marker + Spark Burst */}
+          {mode === "solo" &&
+            activeTabEvent?.notes.map((n, idx) => {
+              if (n.fret < 0 || n.fret > numFrets) return null;
+              const cx = n.fret === 0 ? nutX : fretCenterX(n.fret);
+              const cy = stringY(n.stringIndex);
+              const techLabel = formatTechnique(n.technique);
+              return (
+                <g key={`solo-hit-${activeTabEvent.id}-${idx}`}>
+                  {/* Soft radial crimson glow behind active note */}
+                  <circle cx={cx} cy={cy} r={22} fill="url(#soloSparkGlow)" />
+
+                  {/* Animated hit ripple + spark burst on every note trigger */}
+                  <motion.circle
+                    cx={cx}
+                    cy={cy}
+                    r={11}
+                    fill="none"
+                    stroke="#fda4af"
+                    strokeWidth={2.2}
+                    initial={{ scale: 0.9, opacity: 0.95 }}
+                    animate={{ scale: 2.1, opacity: 0 }}
+                    transition={{ duration: 0.34, ease: "easeOut" }}
+                    style={{ transformOrigin: `${cx}px ${cy}px` }}
+                  />
+                  {[0, 45, 90, 135, 180, 225, 270, 315].map((deg) => {
+                    const rad = (deg * Math.PI) / 180;
+                    const x1 = cx + Math.cos(rad) * 11;
+                    const y1 = cy + Math.sin(rad) * 11;
+                    const x2 = cx + Math.cos(rad) * 20;
+                    const y2 = cy + Math.sin(rad) * 20;
+                    return (
+                      <motion.line
+                        key={`sp-${deg}`}
+                        x1={x1}
+                        y1={y1}
+                        x2={x2}
+                        y2={y2}
+                        stroke="#fda4af"
+                        strokeWidth={1.6}
+                        strokeLinecap="round"
+                        initial={{ opacity: 0.95, scale: 0.7 }}
+                        animate={{ opacity: 0, scale: 1.25 }}
+                        transition={{ duration: 0.28, ease: "easeOut" }}
+                        style={{ transformOrigin: `${cx}px ${cy}px` }}
+                      />
+                    );
+                  })}
+
+                  {/* Main bright crimson active marker with bold white fret number */}
+                  <motion.g
+                    initial={{ scale: 1.25 }}
+                    animate={{ scale: 1 }}
+                    transition={{ type: "spring", stiffness: 460, damping: 22 }}
+                    style={{ transformOrigin: `${cx}px ${cy}px` }}
+                  >
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={11.5}
+                      fill="#ef4444"
+                      stroke="#ffffff"
+                      strokeWidth={2}
+                    />
+                    <text
+                      x={cx}
+                      y={cy + 3.8}
+                      textAnchor="middle"
+                      fill="#ffffff"
+                      fontSize={10.5}
+                      fontWeight={800}
+                      fontFamily="var(--font-mono), monospace"
+                    >
+                      {n.fret}
+                    </text>
+                    {techLabel && (
+                      <g>
+                        <rect
+                          x={cx + 8}
+                          y={cy - 16}
+                          width={13}
+                          height={12}
+                          rx={3}
+                          fill="#18181b"
+                          stroke="#fb7185"
+                          strokeWidth={1}
+                        />
+                        <text
+                          x={cx + 14.5}
+                          y={cy - 7}
+                          textAnchor="middle"
+                          fill="#fda4af"
+                          fontSize={8.5}
+                          fontWeight={700}
+                          fontFamily="var(--font-mono), monospace"
+                        >
+                          {techLabel}
+                        </text>
+                      </g>
+                    )}
+                  </motion.g>
+                </g>
+              );
+            })}
         </svg>
 
         {mode === "chord" && (
-          <div className="mt-2.5 flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-xs text-zinc-400">
-            {[1, 2, 3, 4].map((num) => (
-              <span key={num} className="inline-flex items-center gap-1.5">
-                <span
-                  className="inline-block h-2.5 w-2.5 rounded-full"
-                  style={{ backgroundColor: FINGER_COLORS[num].fill }}
-                />
-                {FINGER_COLORS[num].label}
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-zinc-400">
+            <div className="flex items-center gap-2">
+              <span className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-sm font-bold text-amber-400 leading-none">
+                {currentChord.name}
               </span>
-            ))}
-            <span className="inline-flex items-center gap-1.5 text-emerald-400">
-              <span className="inline-block h-2.5 w-2.5 rounded-full border border-dashed border-emerald-400" />
-              ค้างนิ้ว
-            </span>
+              {anchorFingers.size > 0 && nextChord && (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+                  ค้างนิ้วไป {nextChord.name}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              {[1, 2, 3, 4].map((num) => (
+                <span key={num} className="inline-flex items-center gap-1">
+                  <span
+                    className="inline-block h-2 w-2 rounded-full"
+                    style={{ backgroundColor: FINGER_COLORS[num].fill }}
+                  />
+                  {FINGER_COLORS[num].label}
+                </span>
+              ))}
+              <span className="inline-flex items-center gap-1 text-emerald-400">
+                <span className="inline-block h-2 w-2 rounded-full border border-dashed border-emerald-400" />
+                ค้างนิ้ว
+              </span>
+            </div>
+          </div>
+        )}
+        </div>
+
+        {/* RIGHT SUB-SECTION: Compact Previous + Prominent Next Chord (Horizontal Diagram) */}
+        {mode === "chord" && (
+          <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-2.5 flex flex-col justify-between gap-2">
+            {/* Small Previous Chord Row */}
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] pb-1.5 text-[11px] text-zinc-500">
+              <span>ก่อนหน้า</span>
+              <span className="font-mono text-xs font-semibold text-zinc-400">
+                {prevChord ? prevChord.name : "—"}
+              </span>
+            </div>
+
+            {/* Prominent Next Chord + Horizontal Mini Fretboard */}
+            <div className="flex flex-col justify-center gap-2 flex-1">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-xs font-medium text-zinc-400">คอร์ดถัดไป</span>
+                <span className="font-mono text-3xl font-bold tracking-tight text-amber-400 leading-none">
+                  {nextChord ? nextChord.name : "—"}
+                </span>
+              </div>
+
+              {nextChord ? (
+                <div className="rounded-lg border border-white/[0.06] bg-[#13151b] p-1.5">
+                  <MiniHorizontalChordDiagram
+                    chord={nextChord}
+                    anchorFingers={anchorFingers}
+                    synthSettings={synthSettings}
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-1 items-center justify-center rounded-lg border border-white/[0.05] bg-[#13151b]/60 py-6 font-mono text-xs text-zinc-600">
+                  จบเพลง
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

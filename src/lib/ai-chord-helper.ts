@@ -12,6 +12,9 @@ export interface AiChordGenerationResult {
   title: string;
   artist: string;
   bpm: number;
+  capoFret?: number;
+  tuningSemitones?: number;
+  tuningLabel?: string;
   strumPattern: StrumPatternId;
   rawChordText: string;
 }
@@ -99,6 +102,160 @@ function normalizeResult(
   };
 }
 
+const OCR_RESPONSE_SCHEMA = Schema.object({
+  properties: {
+    title: Schema.string({
+      description:
+        "Song title extracted from header text like 'คอร์ดเพลง ก่อนตาย' -> 'ก่อนตาย' (empty string if not visible)",
+    }),
+    artist: Schema.string({
+      description:
+        "Artist/band name extracted from text like 'จากศิลปิน Big Ass' or 'ศิลปิน : LOSO' (empty string if not visible)",
+    }),
+    bpm: Schema.integer({ description: "Estimated BPM 40..220 (use 90 if unknown)" }),
+    capoFret: Schema.integer({
+      description: "Capo fret number if shown (e.g. 'Capo on fret 1' -> 1), otherwise 0",
+    }),
+    tuningSemitones: Schema.integer({
+      description:
+        "Semitone offset from standard tuning if shown (e.g. 'Tune down 1/2 tone to Eb' -> -1, 'Tune down 1 tone to D' -> -2, 'Capo on fret 1' -> 1, Standard -> 0)",
+    }),
+    tuningLabel: Schema.string({
+      description:
+        "Short human-readable tuning/capo note if shown (e.g. 'Tune down 1/2 tone (Eb)', 'Capo 1', or empty string if standard)",
+    }),
+    strumPattern: Schema.enumString({
+      enum: ["pop", "ballad", "folk", "rock", "fingerpick"],
+      description: "Best fitting guitar strumming pattern based on genre/artist/song style",
+    }),
+    rawChordText: Schema.string({
+      description:
+        "Complete transcribed chord sheet in reading order (column by column left-to-right for multi-column sheets) using [Intro], [Verse 1], [Chorus], [Instru], [Outro] headers and inline [Chord] brackets directly before syllables. Return empty string '' if the image ONLY shows song info/chord diagrams without lyrics.",
+    }),
+  },
+  required: [
+    "title",
+    "artist",
+    "bpm",
+    "capoFret",
+    "tuningSemitones",
+    "tuningLabel",
+    "strumPattern",
+    "rawChordText",
+  ],
+});
+
+export async function ocrChordSheetFromImages(params: {
+  images: Array<{ blob: Blob; mimeType?: string }>;
+  fallbackTitle?: string;
+  fallbackArtist?: string;
+  fallbackBpm?: number;
+}): Promise<AiChordGenerationResult> {
+  const app = getFirebaseApp();
+  if (!app) {
+    throw new Error("ยังไม่ได้ตั้งค่า Firebase config");
+  }
+  if (!params.images || params.images.length === 0) {
+    throw new Error("กรุณาเลือกหรือวางรูปภาพคอร์ดอย่างน้อย 1 รูป");
+  }
+
+  const ai = getAI(app, { backend: new GoogleAIBackend() });
+  const fallbackTitle = params.fallbackTitle || "";
+  const fallbackArtist = params.fallbackArtist || "";
+  const fallbackBpm = params.fallbackBpm ?? 90;
+
+  const ocrPrompt = [
+    "You are an expert OCR transcriber for Thai and international guitar chord sheets (such as chordzaa.com, chordtabs.in.th, dochord).",
+    "Carefully read ALL attached screenshot image(s) and extract BOTH song metadata/info AND the complete guitar chord sheet (if lyrics/chords are shown).",
+    "",
+    "CRITICAL OCR RULES:",
+    "1. Song info extraction: Always extract `title` and `artist` from Thai headers such as `คอร์ดเพลง ก่อนตาย จากศิลปิน Big Ass`, `ตารางคอร์ดกีตาร์ของคอร์ดเพลง ก่อนตาย`, or `ศิลปิน : LOSO` (strip prefixes like `คอร์ดเพลง` and `ศิลปิน :`).",
+    "2. Tuning & Capo detection: Read tuning notes such as `ตั้งเสียงทุกสายต่ำลงครึ่งเสียง (Tune down 1/2 tone to Eb)` -> `tuningSemitones: -1`, `tuningLabel: 'Tune down 1/2 tone (Eb)'`; or `[ Capo on fret 1 ]` -> `capoFret: 1`, `tuningSemitones: 1`, `tuningLabel: 'Capo 1'`. Keep written chord names exactly as shown (do NOT transpose them).",
+    "3. Info-only image: If the image ONLY shows song info, tuning, and chord diagrams without lyrics/progression, extract `title`, `artist`, `tuningSemitones`, `tuningLabel`, `strumPattern`, and set `rawChordText` to empty string `\"\"`.",
+    "4. Multi-column layout: When lyrics+chords are present, read strictly TOP-TO-BOTTOM within Column 1 first, then Column 2, then Column 3, then Column 4 (left to right). NEVER read horizontally across separate columns.",
+    "5. Inline chord placement: Place each chord in square brackets directly before the exact Thai/English syllable it sits above, e.g. `[G]เกิดมาไม่เคยเจอ [Em]ใครเหมือนเธอ`.",
+    "6. Instrumental boxes (e.g. `INTRO : | G | Em | C | D |`, `INSTRU : ...`, `OUTRO : ...`): Output a section header (`[Intro]`, `[Instru]`, `[Outro]`) followed by space-separated bracketed chords per line, e.g. `[G] [Em] [C] [D]`.",
+    "7. Section headers: Add clean section headers (`[Intro]`, `[Verse 1]`, `[Chorus]`, `[Instru]`, `[Bridge]`, `[Outro]`) where appropriate. Remove decorative `*` markers before chorus lines.",
+    "8. Chord diagrams image: Use chord fingering boxes (D, G, Em, A, D7, F#m, B) to cross-check exact chord spellings.",
+    fallbackTitle ? `Hint title: ${fallbackTitle}` : "",
+    fallbackArtist ? `Hint artist: ${fallbackArtist}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const parts: Array<string | Part> = [ocrPrompt];
+  for (const img of params.images) {
+    const base64 = await blobToBase64(img.blob);
+    parts.push({
+      type: "inlineData",
+      inlineData: {
+        data: base64,
+        mimeType: img.mimeType || img.blob.type || "image/png",
+      },
+    });
+  }
+
+  const candidateModels = [
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+  ];
+  let lastError: unknown = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      const model = getGenerativeModel(ai, {
+        model: modelName,
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: OCR_RESPONSE_SCHEMA,
+          temperature: 0.1,
+        },
+      });
+      const result = await model.generateContent(parts);
+      const parsed = JSON.parse(result.response.text()) as Partial<AiChordGenerationResult>;
+      const rawChordText = (parsed.rawChordText ?? "").trim();
+      const extractedTitle = (parsed.title ?? "").trim();
+      const extractedArtist = (parsed.artist ?? "").trim();
+      const tuningLabel = (parsed.tuningLabel ?? "").trim();
+
+      if (!rawChordText && !extractedTitle && !extractedArtist) {
+        throw new Error("ไม่พบข้อความเพลงหรือคอร์ดในรูปภาพ");
+      }
+
+      const rawBpm = Number(parsed.bpm);
+      const bpm = Number.isFinite(rawBpm)
+        ? Math.max(40, Math.min(220, Math.round(rawBpm)))
+        : fallbackBpm;
+      const strumPattern = VALID_PATTERNS.includes(parsed.strumPattern as StrumPatternId)
+        ? (parsed.strumPattern as StrumPatternId)
+        : "pop";
+      const rawCapo = Number(parsed.capoFret);
+      const rawTuning = Number(parsed.tuningSemitones);
+
+      return {
+        title: extractedTitle || fallbackTitle,
+        artist: extractedArtist || fallbackArtist,
+        bpm,
+        capoFret: Number.isFinite(rawCapo) ? Math.max(0, Math.min(11, Math.round(rawCapo))) : 0,
+        tuningSemitones: Number.isFinite(rawTuning)
+          ? Math.max(-11, Math.min(11, Math.round(rawTuning)))
+          : 0,
+        tuningLabel,
+        strumPattern,
+        rawChordText,
+      };
+    } catch (err) {
+      console.warn(`[AI Chord OCR] ${modelName} failed:`, err);
+      lastError = err;
+    }
+  }
+
+  const msg = lastError instanceof Error ? lastError.message : String(lastError ?? "");
+  const shortReason = msg.length > 140 ? `${msg.slice(0, 140)}...` : msg;
+  throw new Error(`OCR อ่านรูปคอร์ดไม่สำเร็จ: ${shortReason || "unknown error"}`);
+}
+
 export async function generateChordsWithAI(params: {
   file?: Blob | null;
   mimeType?: string;
@@ -157,7 +314,7 @@ export async function generateChordsWithAI(params: {
         const parsed = extractJsonObject(result.response.text());
         return normalizeResult(parsed, fallbackTitle, fallbackArtist, fallbackBpm);
       } catch (err) {
-        console.error(`[AI Chord Helper] ${modelName} (googleSearch) failed:`, err);
+        console.warn(`[AI Chord Helper] ${modelName} (googleSearch) failed:`, err);
         lastError = err;
       }
     }
@@ -208,7 +365,7 @@ export async function generateChordsWithAI(params: {
       const parsed = JSON.parse(result.response.text()) as Partial<AiChordGenerationResult>;
       return normalizeResult(parsed, fallbackTitle, fallbackArtist, fallbackBpm);
     } catch (err) {
-      console.error(`[AI Chord Helper] ${modelName} (fallback) failed:`, err);
+      console.warn(`[AI Chord Helper] ${modelName} (fallback) failed:`, err);
       lastError = err;
     }
   }

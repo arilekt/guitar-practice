@@ -20,9 +20,12 @@ import {
   Volume2,
   VolumeX,
   Guitar,
+  Sparkles,
+  Loader2,
 } from "lucide-react";
 import type { ChordEvent, ParsedLine } from "@/types/studio";
 import { BackingAudioEngine, type WaveformData } from "@/lib/audio/backing-engine";
+import { autoAlignChordsFromBlob } from "@/lib/audio/chord-aligner";
 import {
   MultiTrackSyncTimeline,
   type DragAffectMode,
@@ -111,6 +114,7 @@ export function TapToSyncEditor({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [lastShiftMsg, setLastShiftMsg] = useState<string | null>(null);
+  const [autoSyncing, setAutoSyncing] = useState(false);
 
   const lastStrummedEventIdRef = useRef<string | null>(null);
   const lineRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -629,6 +633,27 @@ export function TapToSyncEditor({
     setHighwayDragging(true);
   };
 
+  const handleAutoSyncFromAudio = async () => {
+    if (!backingBlob || autoSyncing || eventsRef.current.length === 0) return;
+    setAutoSyncing(true);
+    setLastShiftMsg("กำลังวิเคราะห์คลื่นเสียง Chroma เพื่อจัดเวลาคอร์ดอัตโนมัติ...");
+    await new Promise((r) => setTimeout(r, 20));
+    try {
+      pushHistory(eventsRef.current);
+      const result = await autoAlignChordsFromBlob(backingBlob, eventsRef.current, bpm);
+      applyEventsUpdate(result.events);
+      setLastShiftMsg(
+        `Auto-Sync จากเสียงเพลงเสร็จแล้ว (ความเข้ากัน ~${result.confidencePct}%) — กดบันทึกเพื่อเก็บ หรือกด Undo ได้`
+      );
+    } catch (err) {
+      setLastShiftMsg(
+        `Auto-Sync ไม่สำเร็จ: ${err instanceof Error ? err.message : "อ่านไฟล์เสียงไม่ได้"}`
+      );
+    } finally {
+      setAutoSyncing(false);
+    }
+  };
+
   return (
     <div className="studio-surface rounded-2xl p-3.5 sm:p-5 space-y-4">
       {/* Header + Timecode + Zoom */}
@@ -642,7 +667,21 @@ export function TapToSyncEditor({
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
+          <button
+            type="button"
+            disabled={!backingBlob || autoSyncing || chordEvents.length === 0}
+            onClick={() => void handleAutoSyncFromAudio()}
+            className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 font-sans text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            title="วิเคราะห์เสียง MP3 ด้วย Chroma Alignment เพื่อวางเวลาคอร์ดทั้งเพลงอัตโนมัติ"
+          >
+            {autoSyncing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" />
+            )}
+            {autoSyncing ? "กำลังซิงก์..." : "Auto-Sync เสียงเพลง"}
+          </button>
           <span className="rounded-lg border border-white/10 bg-[#0e1013] px-2.5 py-1.5 text-amber-400">
             {formatMs(currentMs)} / {formatMs(durationMs)}
           </span>

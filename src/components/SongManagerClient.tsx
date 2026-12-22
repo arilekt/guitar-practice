@@ -21,6 +21,10 @@ import {
   BookOpen,
   Library,
   X,
+  ImagePlus,
+  Loader2,
+  ArrowRight,
+  ArrowLeft,
 } from "lucide-react";
 import type { ChordEvent, MediaType, Song, StrumPatternId } from "@/types/studio";
 import { parseChordSheet } from "@/lib/chord-parser";
@@ -49,7 +53,10 @@ import {
 import { withBasePath } from "@/lib/asset-path";
 import { extractWaveformPeaks, type WaveformData } from "@/lib/audio/backing-engine";
 import { analyzeAudioFile } from "@/lib/audio/audio-analyzer";
-import { generateChordsWithAI } from "@/lib/ai-chord-helper";
+import {
+  generateChordsWithAI,
+  ocrChordSheetFromImages,
+} from "@/lib/ai-chord-helper";
 import { TapToSyncEditor } from "@/components/TapToSyncEditor";
 import { GuitarTunerPanel } from "@/components/GuitarTunerPanel";
 import { AboutGuideModal } from "@/components/AboutGuideModal";
@@ -157,8 +164,10 @@ export function SongManagerClient() {
 
   const [saving, setSaving] = useState(false);
   const [aiGenerating, setAiGenerating] = useState(false);
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const ocrInputRef = React.useRef<HTMLInputElement | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"chords" | "sync" | "tuner">("chords");
+  const [activeTab, setActiveTab] = useState<"step1" | "step2" | "step3" | "tuner">("step1");
   const [aboutOpen, setAboutOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [signInModalOpen, setSignInModalOpen] = useState(false);
@@ -390,6 +399,99 @@ export function SongManagerClient() {
     }
   };
 
+  const handleOcrChordImages = async (files: FileList | File[]) => {
+    const imageFiles = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    if (imageFiles.length === 0 || !selectedId) return;
+
+    setOcrLoading(true);
+    setStatusMsg(`กำลัง OCR อ่านคอร์ดและเนื้อเพลงจากรูปภาพ (${imageFiles.length} รูป)...`);
+    try {
+      const res = await ocrChordSheetFromImages({
+        images: imageFiles.map((f) => ({ blob: f, mimeType: f.type || "image/png" })),
+        fallbackTitle: title && title !== "เพลงใหม่ (Untitled)" ? title : "",
+        fallbackArtist: artist || "",
+        fallbackBpm: bpm,
+      });
+
+      const nextTitle =
+        res.title && res.title !== "Untitled Song"
+          ? res.title
+          : title || selectedSong?.title || "เพลงใหม่";
+      const nextArtist = res.artist || artist;
+      const nextBpm = bpm > 40 ? bpm : res.bpm;
+      const nextRawChordText = res.rawChordText.trim()
+        ? res.rawChordText
+        : rawChordText;
+
+      setTitle(nextTitle);
+      setArtist(nextArtist);
+      setStrumPattern(res.strumPattern);
+      if (res.rawChordText.trim()) {
+        setRawChordText(nextRawChordText);
+      }
+
+      const reparsed = parseChordSheet(
+        nextRawChordText,
+        nextBpm,
+        res.rawChordText.trim() ? [] : chordEvents
+      );
+      setChordEvents(reparsed.chordEvents);
+
+      const patch = {
+        title: nextTitle,
+        artist: nextArtist || null,
+        bpm: nextBpm,
+        transpose,
+        strumPattern: res.strumPattern,
+        rawChordText: nextRawChordText,
+        uniqueChords: reparsed.uniqueChords,
+        chordEvents: reparsed.chordEvents,
+        mediaType,
+        youtubeUrl: null,
+      };
+      const updated = user
+        ? await updateCloudSong(user.uid, selectedId, patch)
+        : await updateSong(selectedId, patch);
+      if (updated) {
+        setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      }
+      const tuningText = res.tuningLabel
+        ? ` · ${res.tuningLabel} (Auto-Sync รองรับอัตโนมัติ)`
+        : res.capoFret && res.capoFret > 0
+        ? ` · Capo เฟรต ${res.capoFret} (Auto-Sync รองรับอัตโนมัติ)`
+        : "";
+      setStatusMsg(
+        res.rawChordText.trim()
+          ? `OCR สำเร็จ: ${nextTitle}${nextArtist ? ` — ${nextArtist}` : ""} (${reparsed.uniqueChords.length} คอร์ด)${tuningText}`
+          : `OCR ข้อมูลเพลงสำเร็จ: ${nextTitle}${nextArtist ? ` — ${nextArtist}` : ""}${tuningText} (วางรูปเนื้อเพลงต่อได้เลย)`
+      );
+    } catch (err) {
+      setStatusMsg(
+        err instanceof Error ? err.message : "OCR อ่านรูปคอร์ดไม่สำเร็จ"
+      );
+    } finally {
+      setOcrLoading(false);
+      if (ocrInputRef.current) ocrInputRef.current.value = "";
+    }
+  };
+
+  const handleChordTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedImages: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) pastedImages.push(f);
+      }
+    }
+    if (pastedImages.length > 0) {
+      e.preventDefault();
+      void handleOcrChordImages(pastedImages);
+    }
+  };
+
   const handleQuickCreateFromAudio = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -495,7 +597,7 @@ export function SongManagerClient() {
       setBackingBlob(file);
       setBackingName(file.name);
       setWaveform(analyzed.waveform);
-      setActiveTab("chords");
+      setActiveTab("step1");
     } catch {
       setStatusMsg("สร้างเพลงจากไฟล์เสียงไม่สำเร็จ");
     } finally {
@@ -911,29 +1013,52 @@ export function SongManagerClient() {
             </div>
           ) : (
             <>
-              {/* Workspace Tab Bar + Global Save Action */}
+              {/* 3-Step Song Builder Stepper + Global Save */}
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex max-w-full overflow-x-auto items-center rounded-xl border border-white/[0.08] bg-[#131519] p-1 text-xs">
+                <div className="flex max-w-full overflow-x-auto items-center gap-1 rounded-xl border border-white/[0.08] bg-[#131519] p-1 text-xs">
                   {(
                     [
-                      { id: "chords", label: "เนื้อเพลงและคอร์ด" },
-                      { id: "sync", label: "ไฟล์เสียง & Tap-to-Sync" },
-                      { id: "tuner", label: "ตั้งสายกีตาร์" },
+                      { id: "step1", num: "1", label: "ข้อมูล & เนื้อเพลง (OCR)" },
+                      { id: "step2", num: "2", label: "อัปโหลด MP3" },
+                      { id: "step3", num: "3", label: "ซิงก์คอร์ด (Edit Sync)" },
                     ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`cursor-pointer whitespace-nowrap rounded-lg px-3.5 py-2 font-medium transition-colors ${
-                        activeTab === tab.id
-                          ? "bg-[#232730] text-amber-400 font-semibold"
-                          : "text-zinc-400 hover:text-stone-200"
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
+                  ).map((step, idx) => (
+                    <React.Fragment key={step.id}>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab(step.id)}
+                        className={`cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 font-medium transition-colors ${
+                          activeTab === step.id
+                            ? "bg-[#232730] text-amber-400 font-semibold"
+                            : "text-zinc-400 hover:text-stone-200"
+                        }`}
+                      >
+                        <span
+                          className={`inline-flex h-4 w-4 items-center justify-center rounded-full font-mono text-[10px] font-bold ${
+                            activeTab === step.id
+                              ? "bg-amber-500 text-zinc-950"
+                              : "bg-white/10 text-zinc-300"
+                          }`}
+                        >
+                          {step.num}
+                        </span>
+                        {step.label}
+                      </button>
+                      {idx < 2 && <span className="text-zinc-600 px-0.5">→</span>}
+                    </React.Fragment>
                   ))}
+                  <div className="mx-1 h-4 w-px bg-white/10" />
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("tuner")}
+                    className={`cursor-pointer whitespace-nowrap rounded-lg px-3 py-2 font-medium transition-colors ${
+                      activeTab === "tuner"
+                        ? "bg-[#232730] text-amber-400 font-semibold"
+                        : "text-zinc-400 hover:text-stone-200"
+                    }`}
+                  >
+                    ตั้งสาย
+                  </button>
                 </div>
 
                 <div className="flex items-center gap-2.5">
@@ -955,8 +1080,8 @@ export function SongManagerClient() {
                 </div>
               </div>
 
-              {/* TAB 1: Metadata & Smart Chord Parser */}
-              {activeTab === "chords" && (
+              {/* STEP 1: Song Info & Lyrics/Chords (with OCR) */}
+              {activeTab === "step1" && (
                 <div className="studio-surface rounded-2xl p-4 sm:p-5 space-y-5">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                     <label className="space-y-1.5">
@@ -1029,17 +1154,45 @@ export function SongManagerClient() {
                           <Sparkles className="h-3.5 w-3.5 text-amber-400" />
                           เนื้อเพลงและคอร์ด ([C] หรือคอร์ดบนบรรทัด)
                         </span>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           {firebaseConfigured && (
-                            <button
-                              type="button"
-                              onClick={() => void handleAiGenerateForCurrentSong()}
-                              disabled={aiGenerating || saving}
-                              className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 transition-colors disabled:opacity-50"
-                            >
-                              <Sparkles className="h-3 w-3" />
-                              {aiGenerating ? "AI กำลังแกะ..." : "AI แกะคอร์ด/เนื้อเพลง"}
-                            </button>
+                            <>
+                              <input
+                                ref={ocrInputRef}
+                                type="file"
+                                accept="image/*"
+                                multiple
+                                className="hidden"
+                                onChange={(e) => {
+                                  if (e.target.files && e.target.files.length > 0) {
+                                    void handleOcrChordImages(e.target.files);
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => ocrInputRef.current?.click()}
+                                disabled={ocrLoading || aiGenerating || saving}
+                                className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25 transition-colors disabled:opacity-50"
+                                title="อัปโหลดรูปชีตคอร์ด (เลือกหลายรูปพร้อมกันได้) หรือกด Ctrl+V วางรูปในช่องเนื้อเพลง"
+                              >
+                                {ocrLoading ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <ImagePlus className="h-3 w-3" />
+                                )}
+                                {ocrLoading ? "กำลัง OCR..." : "OCR รูปคอร์ด"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleAiGenerateForCurrentSong()}
+                                disabled={aiGenerating || ocrLoading || saving}
+                                className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 transition-colors disabled:opacity-50"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                {aiGenerating ? "AI กำลังแกะ..." : "AI แกะคอร์ด/เนื้อเพลง"}
+                              </button>
+                            </>
                           )}
                           <span className="font-mono text-xs text-amber-400 tabular-nums">
                             {parsed.chordEvents.length} events
@@ -1050,6 +1203,8 @@ export function SongManagerClient() {
                         rows={14}
                         value={rawChordText}
                         onChange={(e) => setRawChordText(e.target.value)}
+                        onPaste={handleChordTextareaPaste}
+                        placeholder="วางเนื้อเพลง+คอร์ด หรือกด Ctrl+V วางรูปแคปหน้าจอคอร์ด (เช่น chordzaa) เพื่อ OCR อัตโนมัติได้เลย..."
                         className="w-full rounded-xl border border-white/10 bg-[#0e1013] p-3.5 font-mono text-xs leading-relaxed text-stone-100 focus:border-amber-500 focus:outline-none"
                       />
                     </div>
@@ -1105,68 +1260,118 @@ export function SongManagerClient() {
                       </div>
                     </div>
                   </div>
+                  {/* Step 1 Footer Navigation -> Next: Step 2 Upload MP3 */}
+                  <div className="flex items-center justify-between border-t border-white/[0.07] pt-3">
+                    <span className="text-xs text-zinc-500">
+                      ขั้นที่ 1/3 · ใส่ข้อมูลเพลงและเนื้อร้อง/คอร์ด (หรือวางรูป OCR)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await handleSaveSong();
+                        setActiveTab("step2");
+                      }}
+                      disabled={saving}
+                      className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors disabled:opacity-50"
+                    >
+                      ถัดไป: อัปโหลด MP3
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               )}
 
-              {/* TAB 2: Media Pipeline + Tap-to-Sync Editor */}
-              {activeTab === "sync" && (
-                <div className="space-y-4">
-                  <div className="studio-surface rounded-2xl p-4 sm:p-5 space-y-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-semibold text-stone-100">
-                          ไฟล์เสียง Backing Track (เก็บในเครื่องผ่าน IndexedDB)
-                        </h3>
-                        <p className="text-xs text-zinc-400">
-                          รองรับ MP3 / WAV / MP4 สำหรับตัดเสียงร้องและอัดเสียง 2 แทร็กแบบออฟไลน์
-                        </p>
-                      </div>
-                      <span className="rounded-full border border-white/10 bg-[#0e1013] px-2.5 py-1 font-mono text-[11px] text-zinc-400">
-                        {backingBlob ? "พร้อมใช้งาน" : "ยังไม่ได้เลือกไฟล์"}
-                      </span>
+              {/* STEP 2: Upload MP3 Backing Track */}
+              {activeTab === "step2" && (
+                <div className="studio-surface rounded-2xl p-4 sm:p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-stone-100">
+                        ขั้นที่ 2 · อัปโหลดไฟล์เสียง MP3 (Backing Track)
+                      </h3>
+                      <p className="text-xs text-zinc-400">
+                        รองรับ MP3 / WAV / MP4 สำหรับ Auto-Sync คอร์ด ตัดเสียงร้อง และอัดเสียง (เก็บในเครื่องผ่าน IndexedDB)
+                      </p>
                     </div>
-
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                      <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-white/15 bg-[#0e1013] p-3.5 hover:border-amber-500/60 transition-colors">
-                        <Upload className="h-5 w-5 text-amber-400 shrink-0" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-stone-100">
-                            Backing Track (MP3 / WAV / MP4)
-                          </div>
-                          <div className="truncate text-[11px] font-mono text-zinc-400">
-                            {decodingAudio
-                              ? "กำลังถอดรหัส Waveform..."
-                              : backingName || "คลิกเพื่อเลือกไฟล์เพลงจากเครื่อง"}
-                          </div>
-                        </div>
-                        <input
-                          type="file"
-                          accept="audio/*,video/mp4"
-                          onChange={handleBackingFileUpload}
-                          className="hidden"
-                        />
-                      </label>
-
-                      <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-white/15 bg-[#0e1013] p-3.5 hover:border-emerald-500/50 transition-colors">
-                        <FileAudio className="h-5 w-5 text-emerald-400 shrink-0" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-stone-100">
-                            Vocal Stem เสริม (ไม่บังคับ)
-                          </div>
-                          <div className="truncate text-[11px] font-mono text-zinc-400">
-                            {vocalName || "อัปโหลด vocals.wav / vocals.mp3 สำหรับ A/B Compare"}
-                          </div>
-                        </div>
-                        <input
-                          type="file"
-                          accept="audio/*"
-                          onChange={handleVocalStemUpload}
-                          className="hidden"
-                        />
-                      </label>
-                    </div>
+                    <span
+                      className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+                        backingBlob
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : "border-white/10 bg-[#0e1013] text-zinc-400"
+                      }`}
+                    >
+                      {backingBlob ? "พร้อมใช้งาน" : "ยังไม่ได้เลือกไฟล์"}
+                    </span>
                   </div>
 
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-amber-500/35 bg-[#0e1013] p-5 hover:border-amber-500/70 transition-colors">
+                      <Upload className="h-6 w-6 text-amber-400 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-stone-100">
+                          Backing Track (MP3 / WAV / MP4)
+                        </div>
+                        <div className="truncate text-xs font-mono text-zinc-400 mt-0.5">
+                          {decodingAudio
+                            ? "กำลังถอดรหัส Waveform..."
+                            : backingName || "คลิกเพื่อเลือกไฟล์เพลงจากเครื่อง"}
+                        </div>
+                      </div>
+                      <input
+                        type="file"
+                        accept="audio/*,video/mp4"
+                        onChange={handleBackingFileUpload}
+                        className="hidden"
+                      />
+                    </label>
+
+                    <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-white/15 bg-[#0e1013] p-5 hover:border-emerald-500/50 transition-colors">
+                      <FileAudio className="h-6 w-6 text-emerald-400 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-stone-100">
+                          Vocal Stem เสริม (ไม่บังคับ)
+                        </div>
+                        <div className="truncate text-xs font-mono text-zinc-400 mt-0.5">
+                          {vocalName || "อัปโหลด vocals.wav / vocals.mp3 สำหรับ A/B Compare"}
+                        </div>
+                      </div>
+                      <input
+                        type="file"
+                        accept="audio/*"
+                        onChange={handleVocalStemUpload}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between border-t border-white/[0.07] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("step1")}
+                      className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181b21] px-3.5 py-2 text-xs font-medium text-stone-200 hover:border-white/25 transition-colors"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      ย้อนกลับ: เนื้อเพลง
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await handleSaveSong();
+                        setActiveTab("step3");
+                      }}
+                      disabled={saving || decodingAudio}
+                      className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors disabled:opacity-50"
+                    >
+                      ถัดไป: ซิงก์คอร์ด
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* STEP 3: Edit Sync & Save */}
+              {activeTab === "step3" && (
+                <div className="space-y-4">
                   <TapToSyncEditor
                     songId={selectedSong.id}
                     bpm={bpm}
@@ -1177,6 +1382,35 @@ export function SongManagerClient() {
                     onEventsChange={setChordEvents}
                     onSaveToDb={(events) => handleSaveSong(events)}
                   />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#131519] px-4 py-3">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("step2")}
+                      className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181b21] px-3.5 py-2 text-xs font-medium text-stone-200 hover:border-white/25 transition-colors"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      ย้อนกลับ: อัปโหลด MP3
+                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveSong()}
+                        disabled={saving}
+                        className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors disabled:opacity-50"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {saving ? "กำลังบันทึก..." : "บันทึกเพลง"}
+                      </button>
+                      <Link
+                        href={`/play?id=${encodeURIComponent(selectedSong.id)}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        เข้าห้องซ้อม
+                      </Link>
+                    </div>
+                  </div>
                 </div>
               )}
 

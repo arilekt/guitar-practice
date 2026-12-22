@@ -47,8 +47,20 @@ export function getFirebaseApp(): FirebaseApp | null {
   }
   if (!cachedAppCheck && typeof window !== "undefined") {
     const siteKey = (process.env.NEXT_PUBLIC_RECAPTCHA_SITE_KEY || "").trim();
-    if (siteKey) {
+    const isLocalhost =
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1";
+    const debugToken = (process.env.NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG_TOKEN || "").trim();
+
+    // On localhost, reCAPTCHA Enterprise rejects non-allowlisted local domains and produces
+    // invalid tokens ([401] Firebase App Check token is invalid). Only init App Check locally
+    // when an explicit debug token is configured; always init in production.
+    if (siteKey && (!isLocalhost || Boolean(debugToken))) {
       try {
+        if (isLocalhost && debugToken) {
+          (window as unknown as Record<string, unknown>).FIREBASE_APPCHECK_DEBUG_TOKEN =
+            debugToken;
+        }
         cachedAppCheck = initializeAppCheck(cachedApp, {
           provider: new ReCaptchaEnterpriseProvider(siteKey),
           isTokenAutoRefreshEnabled: true,
