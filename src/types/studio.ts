@@ -1,6 +1,14 @@
 export type MediaType = "local-audio" | "local-video" | "youtube" | "none";
 
-export type StrumPatternId = "pop" | "ballad" | "folk" | "rock" | "fingerpick";
+export type StrumPatternId =
+  | "pop"
+  | "ballad"
+  | "folk"
+  | "rock"
+  | "fingerpick"
+  | "single"
+  | "chuck"
+  | "staccato";
 
 export interface ChordEvent {
   id: string;
@@ -34,6 +42,8 @@ export interface Song {
   bpm: number;
   transpose: number;
   strumPattern: StrumPatternId | string;
+  /** Optional per-section strum pattern overrides (e.g. { "Intro": "single", "Chorus": "rock" }) */
+  sectionStrums?: Record<string, StrumPatternId>;
   rawChordText: string;
   uniqueChords: string[];
   chordEvents: ChordEvent[];
@@ -54,6 +64,7 @@ export interface SongInput {
   bpm?: number;
   transpose?: number;
   strumPattern?: StrumPatternId | string;
+  sectionStrums?: Record<string, StrumPatternId>;
   rawChordText: string;
   uniqueChords?: string[];
   chordEvents?: ChordEvent[];

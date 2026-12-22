@@ -1,4 +1,4 @@
-import type { ChordEvent, StrumPatternId } from "@/types/studio";
+import type { ChordEvent, ParsedLine, StrumPatternId } from "@/types/studio";
 import { STRUM_PATTERNS, type StrumStroke } from "@/lib/strum-patterns";
 import { unlockAudioContext } from "@/lib/audio/strum-synth";
 
@@ -16,6 +16,8 @@ export interface AutoSyncResult {
   detectedStrumSteps: StrumStroke[];
   /** Closest built-in strum preset ID */
   detectedStrumPatternId: StrumPatternId;
+  /** Per-section dynamically detected strum patterns (e.g. Intro -> single, Verse -> staccato/chuck, Chorus -> rock/pop) */
+  detectedSectionStrums: Record<string, StrumPatternId>;
 }
 
 const NOTE_TO_PC: Record<string, number> = {
@@ -452,6 +454,112 @@ function detectStrumPatternFromAlignedBars(
 }
 
 /**
+ * Classifies an appropriate strumming pattern per song section (Intro, Verse, Chorus, Bridge, Outro)
+ * by comparing each section's RMS loudness & 8th-note attack density against the full song.
+ */
+function detectSectionStrumsFromAudio(
+  rms: Float32Array,
+  strumAttack: Float32Array,
+  hopSec: number,
+  alignedEvents: ChordEvent[],
+  lines: ParsedLine[] | undefined,
+  globalPreset: StrumPatternId
+): Record<string, StrumPatternId> {
+  if (!lines || lines.length === 0 || alignedEvents.length === 0) return {};
+
+  // Map lineIndex -> sectionLabel
+  const lineToSection = new Map<number, string>();
+  let currentSec = "Intro";
+  for (const line of lines) {
+    if (line.isSectionHeader && line.sectionLabel) {
+      currentSec = line.sectionLabel.trim();
+    } else {
+      lineToSection.set(line.lineIndex, currentSec);
+    }
+  }
+
+  // Group aligned events by section
+  const sectionSpans = new Map<string, Array<{ startMs: number; endMs: number }>>();
+  for (let i = 0; i < alignedEvents.length; i++) {
+    const ev = alignedEvents[i];
+    const sec = lineToSection.get(ev.lineIndex);
+    if (!sec) continue;
+    const nextMs =
+      i + 1 < alignedEvents.length ? alignedEvents[i + 1].timestampMs : ev.timestampMs + 2500;
+    const list = sectionSpans.get(sec) ?? [];
+    list.push({ startMs: ev.timestampMs, endMs: Math.max(ev.timestampMs + 400, nextMs) });
+    sectionSpans.set(sec, list);
+  }
+
+  // Song-wide 90th-percentile RMS as reference "full band" loudness
+  const sortedRms = Array.from(rms).sort((a, b) => a - b);
+  const refRms = sortedRms[Math.floor(sortedRms.length * 0.9)] || 1e-6;
+
+  const result: Record<string, StrumPatternId> = {};
+
+  for (const [sec, spans] of sectionSpans.entries()) {
+    let secRmsSum = 0;
+    let secFrames = 0;
+    const slotSum = new Float64Array(8);
+    let slotBars = 0;
+
+    for (const sp of spans) {
+      const fStart = Math.max(0, Math.floor((sp.startMs / 1000) / hopSec));
+      const fEnd = Math.min(rms.length - 1, Math.ceil((sp.endMs / 1000) / hopSec));
+      for (let f = fStart; f <= fEnd; f++) {
+        secRmsSum += rms[f];
+        secFrames++;
+      }
+
+      const durMs = sp.endMs - sp.startMs;
+      if (durMs >= 1100 && durMs <= 4500) {
+        const slotMs = durMs / 8;
+        for (let s = 0; s < 8; s++) {
+          const cf = Math.round(((sp.startMs + s * slotMs) / 1000) / hopSec);
+          if (cf >= 0 && cf < strumAttack.length) slotSum[s] += strumAttack[cf];
+        }
+        slotBars++;
+      }
+    }
+
+    const relRms = secFrames > 0 ? secRmsSum / (secFrames * refRms) : 0.6;
+    let maxSlot = 1e-6;
+    for (let s = 0; s < 8; s++) if (slotSum[s] > maxSlot) maxSlot = slotSum[s];
+    let activeSlots = 0;
+    for (let s = 0; s < 8; s++) {
+      if (slotSum[s] / maxSlot >= 0.45) activeSlots++;
+    }
+
+    const secLower = sec.toLowerCase();
+    const isIntroOrOutro = /intro|outro|อินโทร/.test(secLower);
+    const isChorus = /chorus|hook|ฮุค/.test(secLower);
+    const isVerseOrPre = /verse|pre|bridge|ท่อน/.test(secLower);
+
+    if ((isIntroOrOutro && relRms < 0.72) || relRms < 0.42 || (slotBars > 0 && activeSlots <= 2)) {
+      // Quiet / sparse Intro, Outro, or breakdown -> single held downstroke
+      result[sec] = "single";
+    } else if (isVerseOrPre && relRms < 0.78) {
+      // Mid-energy Verse: check if off-beats (&) are strong (chuck/ซมซาน groove) vs on-beat bursts (staccato)
+      const offBeatEnergy = slotSum[1] + slotSum[3] + slotSum[5] + slotSum[7];
+      const onBeatEnergy = slotSum[0] + slotSum[2] + slotSum[4] + slotSum[6] + 1e-6;
+      result[sec] = offBeatEnergy / onBeatEnergy >= 0.75 ? "chuck" : "staccato";
+    } else if (isChorus || relRms >= 0.78) {
+      // Full-energy Chorus -> full driving pattern
+      result[sec] =
+        globalPreset === "single" || globalPreset === "staccato"
+          ? relRms >= 0.85
+            ? "rock"
+            : "pop"
+          : globalPreset;
+    } else {
+      result[sec] = globalPreset;
+    }
+  }
+
+  return result;
+}
+
+/**
  * Performs Semi-Markov / Viterbi Forced Alignment between the known chord sequence
  * and the audio's 12-bin Chroma features.
  * Handles variable chord lengths (half-bar, 1-bar, 2-bar, solo gaps) automatically.
@@ -459,7 +567,8 @@ function detectStrumPatternFromAlignedBars(
 export function alignChordsToAudioBuffer(
   buffer: AudioBuffer,
   chordEvents: ChordEvent[],
-  bpm = 90
+  bpm = 90,
+  lines?: ParsedLine[]
 ): AutoSyncResult {
   const audioDurationMs = Math.round(buffer.duration * 1000);
   if (chordEvents.length === 0) {
@@ -471,6 +580,7 @@ export function alignChordsToAudioBuffer(
       detectedCapoShift: 0,
       detectedStrumSteps: [...STRUM_PATTERNS.pop.steps],
       detectedStrumPatternId: "pop",
+      detectedSectionStrums: {},
     };
   }
 
@@ -687,6 +797,14 @@ export function alignChordsToAudioBuffer(
       timestampMs: Math.round((firstActive + (i * activeSpan) / M) * hopSec * 1000),
     }));
     const strum = detectStrumPatternFromAlignedBars(strumAttack, hopSec, fallbackEvents, bpm);
+    const sectionStrums = detectSectionStrumsFromAudio(
+      rms,
+      strumAttack,
+      hopSec,
+      fallbackEvents,
+      lines,
+      strum.patternId
+    );
     return {
       events: fallbackEvents,
       avgMatch: 0.5,
@@ -695,6 +813,7 @@ export function alignChordsToAudioBuffer(
       detectedCapoShift,
       detectedStrumSteps: strum.steps,
       detectedStrumPatternId: strum.patternId,
+      detectedSectionStrums: sectionStrums,
     };
   }
 
@@ -743,6 +862,14 @@ export function alignChordsToAudioBuffer(
   }));
 
   const strum = detectStrumPatternFromAlignedBars(strumAttack, hopSec, alignedEvents, bpm);
+  const sectionStrums = detectSectionStrumsFromAudio(
+    rms,
+    strumAttack,
+    hopSec,
+    alignedEvents,
+    lines,
+    strum.patternId
+  );
 
   return {
     events: alignedEvents,
@@ -752,19 +879,21 @@ export function alignChordsToAudioBuffer(
     detectedCapoShift,
     detectedStrumSteps: strum.steps,
     detectedStrumPatternId: strum.patternId,
+    detectedSectionStrums: sectionStrums,
   };
 }
 
 /**
- * Convenience wrapper: decodes an audio Blob and runs Chroma Forced Alignment.
+ * Convenience wrapper: decodes an audio Blob and runs Chroma Forced Alignment + Per-Section Strum Detection.
  */
 export async function autoAlignChordsFromBlob(
   blob: Blob,
   chordEvents: ChordEvent[],
-  bpm = 90
+  bpm = 90,
+  lines?: ParsedLine[]
 ): Promise<AutoSyncResult> {
   const ctx = await unlockAudioContext();
   const arrayBuffer = await blob.arrayBuffer();
   const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
-  return alignChordsToAudioBuffer(audioBuffer, chordEvents, bpm);
+  return alignChordsToAudioBuffer(audioBuffer, chordEvents, bpm, lines);
 }

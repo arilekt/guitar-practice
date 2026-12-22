@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Plus,
   Search,
@@ -75,6 +76,7 @@ Am         F          G        C
 พร้อมส่งเข้าโหมด Tap-to-Sync และ Blueprint Studio`;
 
 export function SongManagerClient() {
+  const router = useRouter();
   const {
     user,
     loading: authLoading,
@@ -151,6 +153,7 @@ export function SongManagerClient() {
   const [bpm, setBpm] = useState(84);
   const [transpose, setTranspose] = useState(0);
   const [strumPattern, setStrumPattern] = useState<StrumPatternId>("pop");
+  const [sectionStrums, setSectionStrums] = useState<Record<string, StrumPatternId>>({});
   const [rawChordText, setRawChordText] = useState("");
   const [mediaType, setMediaType] = useState<MediaType>("none");
   const [chordEvents, setChordEvents] = useState<ChordEvent[]>([]);
@@ -185,6 +188,7 @@ export function SongManagerClient() {
     setBpm(selectedSong.bpm);
     setTranspose(selectedSong.transpose);
     setStrumPattern((selectedSong.strumPattern as StrumPatternId) || "pop");
+    setSectionStrums(selectedSong.sectionStrums ?? {});
     setRawChordText(selectedSong.rawChordText);
     setMediaType(selectedSong.mediaType === "youtube" ? "none" : selectedSong.mediaType);
     setChordEvents(selectedSong.chordEvents ?? []);
@@ -297,6 +301,7 @@ export function SongManagerClient() {
         bpm,
         transpose,
         strumPattern,
+        sectionStrums,
         rawChordText,
         uniqueChords: parsed.uniqueChords,
         chordEvents: eventsToSave,
@@ -317,6 +322,13 @@ export function SongManagerClient() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleOpenPracticeStudio = async (songId: string) => {
+    if (selectedId === songId) {
+      await handleSaveSong();
+    }
+    router.push(`/play?id=${encodeURIComponent(songId)}`);
   };
 
   const handleDuplicate = async (id: string) => {
@@ -761,6 +773,14 @@ export function SongManagerClient() {
               <Library className="h-3.5 w-3.5" />
               <span>คลังเพลง ({loadingSongs ? "..." : songs.length})</span>
             </button>
+            <Link
+              href="/scales"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 transition-colors whitespace-nowrap"
+              title="เปิดหน้าห้องซ้อมไล่สเกลกีตาร์"
+            >
+              <Music2 className="h-3.5 w-3.5" />
+              <span>ไล่สเกล</span>
+            </Link>
           </div>
 
           <div className="flex items-center gap-2">
@@ -812,13 +832,15 @@ export function SongManagerClient() {
             )}
 
             {selectedId && (
-              <Link
-                href={`/play?id=${encodeURIComponent(selectedId)}`}
-                className="hidden sm:inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleOpenPracticeStudio(selectedId)}
+                className="cursor-pointer hidden sm:inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors disabled:opacity-60"
               >
                 <Play className="h-4 w-4 fill-current" />
                 เข้าห้องซ้อม
-              </Link>
+              </button>
             )}
           </div>
         </div>
@@ -1374,6 +1396,7 @@ export function SongManagerClient() {
                 <div className="space-y-4">
                   <TapToSyncEditor
                     songId={selectedSong.id}
+                    songTitle={title || selectedSong.title}
                     bpm={bpm}
                     lines={parsed.lines}
                     chordEvents={parsed.chordEvents}
@@ -1381,6 +1404,20 @@ export function SongManagerClient() {
                     backingBlob={backingBlob}
                     onEventsChange={setChordEvents}
                     onSaveToDb={(events) => handleSaveSong(events)}
+                    onBackingBlobReplaced={async (newBlob, newWaveform) => {
+                      const trimmedName = (backingName || `${title || "track"}.wav`).replace(
+                        /\.[^/.]+$/,
+                        "-trimmed.wav"
+                      );
+                      setBackingBlob(newBlob);
+                      setWaveform(newWaveform);
+                      setBackingName(trimmedName);
+                      await saveBackingTrack(selectedSong.id, newBlob, trimmedName, newBlob.type);
+                    }}
+                    onSectionStrumsDetected={(detectedMap, globalPat) => {
+                      setSectionStrums(detectedMap);
+                      setStrumPattern(globalPat);
+                    }}
                   />
 
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#131519] px-4 py-3">
@@ -1402,13 +1439,15 @@ export function SongManagerClient() {
                         <Save className="h-3.5 w-3.5" />
                         {saving ? "กำลังบันทึก..." : "บันทึกเพลง"}
                       </button>
-                      <Link
-                        href={`/play?id=${encodeURIComponent(selectedSong.id)}`}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleOpenPracticeStudio(selectedSong.id)}
+                        className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors disabled:opacity-60"
                       >
                         <Play className="h-3.5 w-3.5 fill-current" />
                         เข้าห้องซ้อม
-                      </Link>
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1451,13 +1490,15 @@ export function SongManagerClient() {
             <Save className="h-4 w-4" />
             {saving ? "กำลังบันทึก..." : "บันทึก"}
           </button>
-          <Link
-            href={`/play?id=${encodeURIComponent(selectedId)}`}
-            className="flex-[1.4] inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 py-2.5 text-sm font-semibold text-zinc-950"
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleOpenPracticeStudio(selectedId)}
+            className="cursor-pointer flex-[1.4] inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 py-2.5 text-sm font-semibold text-zinc-950 disabled:opacity-60"
           >
             <Play className="h-4 w-4 fill-current" />
             เข้าห้องซ้อม
-          </Link>
+          </button>
         </div>
       )}
     </div>

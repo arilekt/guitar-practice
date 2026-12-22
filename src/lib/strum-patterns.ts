@@ -50,6 +50,24 @@ export const STRUM_PATTERNS: Record<StrumPatternId, StrumPattern> = {
     description: "↓  ↑  ↓  ↑  ↓  ↑  ↓  ↑",
     steps: ["D", "U", "D", "U", "D", "U", "D", "U"],
   },
+  single: {
+    id: "single",
+    label: "ดีดลงทีเดียว (Intro / ปล่อยค้าง)",
+    description: "↓  •  •  •  •  •  •  •",
+    steps: ["D", "-", "-", "-", "-", "-", "-", "-"],
+  },
+  chuck: {
+    id: "chuck",
+    label: "ตบหยุด / ซมซาน (ลง ขึ้น ตบ)",
+    description: "↓  ↑  ×  •  ↓  ↑  ×  •",
+    steps: ["D", "U", "M", "-", "D", "U", "M", "-"],
+  },
+  staccato: {
+    id: "staccato",
+    label: "ร็อกตบสั้น + เว้น (Verse)",
+    description: "↓  ↓  ×  •  ↓  ↓  ×  •",
+    steps: ["D", "D", "M", "-", "D", "D", "M", "-"],
+  },
 };
 
 export function getStrumPattern(id: string): StrumPattern {

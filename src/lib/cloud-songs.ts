@@ -42,6 +42,10 @@ function docToSong(data: Record<string, unknown>, id: string): Song {
     bpm: typeof data.bpm === "number" ? data.bpm : 84,
     transpose: typeof data.transpose === "number" ? data.transpose : 0,
     strumPattern: typeof data.strumPattern === "string" ? data.strumPattern : "pop",
+    sectionStrums:
+      data.sectionStrums && typeof data.sectionStrums === "object"
+        ? (data.sectionStrums as Song["sectionStrums"])
+        : {},
     rawChordText: typeof data.rawChordText === "string" ? data.rawChordText : "",
     uniqueChords: Array.isArray(data.uniqueChords) ? (data.uniqueChords as string[]) : [],
     chordEvents: Array.isArray(data.chordEvents)
@@ -104,6 +108,7 @@ export async function createCloudSong(uid: string, input: SongInput): Promise<So
     bpm,
     transpose: input.transpose ?? 0,
     strumPattern: input.strumPattern ?? "pop",
+    sectionStrums: input.sectionStrums ?? {},
     rawChordText: input.rawChordText,
     uniqueChords,
     chordEvents,
@@ -159,6 +164,7 @@ export async function updateCloudSong(
     bpm: nextBpm,
     transpose: patch.transpose ?? existing.transpose,
     strumPattern: patch.strumPattern ?? existing.strumPattern,
+    sectionStrums: patch.sectionStrums ?? existing.sectionStrums ?? {},
     rawChordText: nextRawText,
     uniqueChords: nextUnique,
     chordEvents: nextEvents,

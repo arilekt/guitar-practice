@@ -39,6 +39,8 @@ interface LiveInputMixerPanelProps {
   getBackingOutputNode: () => Promise<GainNode | null>;
   onStartRecordingPlayback?: () => Promise<void>;
   onStopRecordingPlayback?: () => void;
+  /** Optional main stage (Guitar + Lyrics) rendered between the compact Dual-Track header and bottom mixer controls */
+  stageContent?: React.ReactNode;
 }
 
 export function LiveInputMixerPanel({
@@ -49,6 +51,7 @@ export function LiveInputMixerPanel({
   getBackingOutputNode,
   onStartRecordingPlayback,
   onStopRecordingPlayback,
+  stageContent,
 }: LiveInputMixerPanelProps) {
   const engineRef = useRef<LiveInputEngine | null>(null);
   const [armed, setArmed] = useState(false);
@@ -335,83 +338,90 @@ export function LiveInputMixerPanel({
   const inTune = tuner !== null && Math.abs(tuner.cents) <= 6;
 
   return (
-    <div className="studio-surface rounded-2xl p-4 sm:p-5 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#1b1e24] text-rose-400">
-            <Activity className="h-4 w-4" />
+    <div className="space-y-2.5">
+      {/* Compact Top Recording Bar (Mobile-friendly: stays ABOVE Guitar & Lyrics) */}
+      <div className="studio-surface rounded-xl sm:rounded-2xl px-3 py-2.5 sm:px-4 sm:py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#1b1e24] text-rose-400">
+              <Activity className="h-3.5 w-3.5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="truncate text-xs sm:text-sm font-semibold text-stone-100">
+                บันทึกเสียงกีตาร์ &amp; ไมค์ (Dual-Track)
+              </h3>
+              <p className="hidden sm:block text-[11px] text-zinc-400 truncate">
+                บันทึกแยก 2 แทร็ก: Master Mix + เสียงกีตาร์ดิบ (Dry)
+                {armed && activeMicLabel ? ` · ไมค์: ${activeMicLabel}` : ""}
+              </p>
+            </div>
           </div>
-          <div>
-            <h3 className="text-sm font-semibold text-stone-100">
-              บันทึกเสียงกีตาร์ &amp; ไมค์ (Dual-Track)
-            </h3>
-            <p className="text-xs text-zinc-400">
-              บันทึกแยก 2 แทร็กพร้อมกัน: Master Mix + เสียงกีตาร์ดิบ (Dry)
-              {armed && activeMicLabel ? ` · ไมค์: ${activeMicLabel}` : ""}
-            </p>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleTogglePassthrough()}
+              className={`cursor-pointer inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold transition-colors border ${
+                armed && monitorVol > 0
+                  ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                  : "border-white/10 bg-[#1b1e24] text-stone-200 hover:border-amber-400/50"
+              }`}
+              title="เปิดเสียงกีตาร์สด (Passthrough) ให้ได้ยินพร้อมกับเพลงที่เล่นอยู่"
+            >
+              <Headphones className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+              <span className="hidden xs:inline">Passthrough:</span> {armed && monitorVol > 0 ? "เปิด" : "ปิด"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleArm()}
+              className={`cursor-pointer inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold transition-colors border ${
+                armed
+                  ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                  : "border-white/10 bg-[#1b1e24] text-stone-200 hover:border-white/25"
+              }`}
+            >
+              {armed ? <Mic className="h-3 w-3 sm:h-3.5 sm:w-3.5" /> : <MicOff className="h-3 w-3 sm:h-3.5 sm:w-3.5" />}
+              {armed ? "พร้อมรับเสียง" : "เปิดอินพุต"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleRecord()}
+              className={`cursor-pointer inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] sm:text-xs font-semibold transition-colors ${
+                recording
+                  ? "bg-rose-500 text-white animate-pulse"
+                  : "bg-rose-600 text-white hover:bg-rose-500"
+              }`}
+            >
+              {recording ? (
+                <Square className="h-3 w-3 fill-current" />
+              ) : (
+                <Circle className="h-3 w-3 fill-current" />
+              )}
+              {recording ? "หยุดอัด" : "เริ่มอัด"}
+            </button>
           </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleTogglePassthrough()}
-            className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors border ${
-              armed && monitorVol > 0
-                ? "border-amber-400 bg-amber-500/20 text-amber-200"
-                : "border-white/10 bg-[#1b1e24] text-stone-200 hover:border-amber-400/50"
-            }`}
-            title="เปิดเสียงกีตาร์สด (Passthrough) ให้ได้ยินพร้อมกับเพลงที่เล่นอยู่"
-          >
-            <Headphones className="h-3.5 w-3.5" />
-            Passthrough: {armed && monitorVol > 0 ? "เปิด" : "ปิด"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleToggleArm()}
-            className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors border ${
-              armed
-                ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
-                : "border-white/10 bg-[#1b1e24] text-stone-200 hover:border-white/25"
-            }`}
-          >
-            {armed ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
-            {armed ? "พร้อมรับเสียง" : "เปิดอินพุต"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleToggleRecord()}
-            className={`cursor-pointer inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
-              recording
-                ? "bg-rose-500 text-white animate-pulse"
-                : "bg-rose-600 text-white hover:bg-rose-500"
-            }`}
-          >
-            {recording ? (
-              <Square className="h-3.5 w-3.5 fill-current" />
-            ) : (
-              <Circle className="h-3.5 w-3.5 fill-current" />
-            )}
-            {recording ? "หยุดอัด" : "เริ่มอัด Dual-Track"}
-          </button>
-        </div>
+        {error && (
+          <div className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300">
+            {error}
+          </div>
+        )}
       </div>
 
-      {/* Hardware Latency Notice */}
-      <div className="flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200/90">
-        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
-        <span>
-          แนะนำใช้หูฟังมีสาย + อินเทอร์เฟซแบบสาย (TRRS / USB-C) — หลีกเลี่ยงหูฟัง Bluetooth ขณะอัดสด (ดีเลย์ ~150–250ms)
-        </span>
-      </div>
+      {/* Main Guitar + Lyrics Stage injected right below the compact Record Bar */}
+      {stageContent}
 
-      {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-          {error}
+      {/* Detailed Mixer, Tuner, Latency & Takes moved BELOW the Guitar & Lyrics */}
+      <div className="studio-surface rounded-2xl p-3.5 sm:p-5 space-y-4">
+        {/* Hardware Latency Notice */}
+        <div className="flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-200/90">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <span>
+            แนะนำใช้หูฟังมีสาย + อินเทอร์เฟซแบบสาย (TRRS / USB-C) — หลีกเลี่ยงหูฟัง Bluetooth ขณะอัดสด (ดีเลย์ ~150–250ms)
+          </span>
         </div>
-      )}
 
       {/* Meter + Built-in Chromatic Tuner */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
@@ -707,6 +717,7 @@ export function LiveInputMixerPanel({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

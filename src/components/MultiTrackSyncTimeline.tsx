@@ -22,6 +22,7 @@ interface MultiTrackSyncTimelineProps {
   onSelectEvent: (index: number) => void;
   onBeginDragHistory: () => void;
   onShiftAllLive: (updated: ChordEvent[], msg: string) => void;
+  onDeleteWaveRange?: (startMs: number, endMs: number) => void;
 }
 
 function formatShort(ms: number): string {
@@ -89,6 +90,7 @@ export function MultiTrackSyncTimeline({
   onSelectEvent,
   onBeginDragHistory,
   onShiftAllLive,
+  onDeleteWaveRange,
 }: MultiTrackSyncTimelineProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -97,6 +99,16 @@ export function MultiTrackSyncTimeline({
   const [isDragging, setIsDragging] = useState(false);
   const [snappedToPlayhead, setSnappedToPlayhead] = useState(false);
   const dragRef = useRef<ActiveDrag>({ kind: "none" });
+  const [waveSelection, setWaveSelection] = useState<{
+    startMs: number;
+    endMs: number;
+  } | null>(null);
+  const waveSelectRef = useRef<{
+    startX: number;
+    anchorMs: number;
+    moved: boolean;
+  } | null>(null);
+  const [selectingWave, setSelectingWave] = useState(false);
 
   // Compute span of chord track vs master MP3 duration
   const { minChordMs, maxChordMs, totalAxisMs } = useMemo(() => {
@@ -114,6 +126,80 @@ export function MultiTrackSyncTimeline({
     const axis = Math.max(30000, durationMs || 0, max + 6000);
     return { minChordMs: safeMin, maxChordMs: max, totalAxisMs: axis };
   }, [chordEvents, durationMs]);
+
+  // Drag-to-select region on Track 1 (Wave MP3) + Delete/Backspace to cut selected range
+  useEffect(() => {
+    if (!selectingWave) return;
+    const clientXToMs = (clientX: number) => {
+      const el = trackAreaRef.current;
+      if (!el) return 0;
+      const rect = el.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      return Math.min(durationMs || totalAxisMs, Math.round(ratio * totalAxisMs));
+    };
+
+    const onMove = (e: PointerEvent) => {
+      const st = waveSelectRef.current;
+      if (!st) return;
+      if (Math.abs(e.clientX - st.startX) >= 5) st.moved = true;
+      if (!st.moved) return;
+      const cur = clientXToMs(e.clientX);
+      setWaveSelection({
+        startMs: Math.min(st.anchorMs, cur),
+        endMs: Math.max(st.anchorMs, cur),
+      });
+    };
+
+    const onUp = () => {
+      const st = waveSelectRef.current;
+      waveSelectRef.current = null;
+      setSelectingWave(false);
+      if (st && !st.moved) {
+        setWaveSelection(null);
+        onSeekMs(st.anchorMs);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [selectingWave, durationMs, totalAxisMs, onSeekMs]);
+
+  useEffect(() => {
+    if (!waveSelection || !onDeleteWaveRange) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "Escape") {
+        setWaveSelection(null);
+        return;
+      }
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (waveSelection.endMs - waveSelection.startMs >= 200) {
+          e.preventDefault();
+          const { startMs, endMs } = waveSelection;
+          setWaveSelection(null);
+          onDeleteWaveRange(startMs, endMs);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [waveSelection, onDeleteWaveRange]);
+
+  const handleWavePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const el = trackAreaRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const anchorMs = Math.min(durationMs || totalAxisMs, Math.round(ratio * totalAxisMs));
+    waveSelectRef.current = { startX: e.clientX, anchorMs, moved: false };
+    setSelectingWave(true);
+  };
 
   // Build lyric blocks mapped to the exact same time axis
   const lyricBlocks = useMemo<LyricBlock[]>(() => {
@@ -268,9 +354,9 @@ export function MultiTrackSyncTimeline({
     );
   };
 
-  // Auto-scroll horizontal timeline to follow yellow playhead while playing (like Note-Time)
+  // Auto-scroll horizontal timeline to keep yellow playhead synced with Note-Time (both playing & seeking)
   useEffect(() => {
-    if (!isPlaying || isDragging || zoom <= 1) return;
+    if (isDragging || selectingWave || zoom <= 1) return;
     const scroller = scrollRef.current;
     const trackEl = trackAreaRef.current;
     if (!scroller || !trackEl || totalAxisMs <= 0) return;
@@ -280,11 +366,22 @@ export function MultiTrackSyncTimeline({
     if (totalW <= viewW) return;
 
     const playheadX = (currentMs / totalAxisMs) * totalW;
-    const targetScrollLeft = Math.max(0, Math.min(totalW - viewW, playheadX - viewW * 0.28));
-    if (Math.abs(scroller.scrollLeft - targetScrollLeft) > 8) {
-      scroller.scrollLeft = targetScrollLeft;
+    if (isPlaying) {
+      const targetScrollLeft = Math.max(0, Math.min(totalW - viewW, playheadX - viewW * 0.28));
+      if (Math.abs(scroller.scrollLeft - targetScrollLeft) > 8) {
+        scroller.scrollLeft = targetScrollLeft;
+      }
+    } else {
+      // When paused/seeking, only scroll if the yellow playhead falls outside the visible viewport
+      const margin = viewW * 0.1;
+      if (
+        playheadX < scroller.scrollLeft + margin ||
+        playheadX > scroller.scrollLeft + viewW - margin
+      ) {
+        scroller.scrollLeft = Math.max(0, Math.min(totalW - viewW, playheadX - viewW * 0.28));
+      }
     }
-  }, [isPlaying, isDragging, currentMs, totalAxisMs, zoom]);
+  }, [isPlaying, isDragging, selectingWave, currentMs, totalAxisMs, zoom]);
 
   // Draw Track 1 MP3 Waveform across `0 -> durationMs` inside `totalAxisMs`
   useEffect(() => {
@@ -694,13 +791,44 @@ export function MultiTrackSyncTimeline({
 
           {/* TRACK 1: MP3 Waveform (Master Axis) */}
           <div
-            onClick={handleRulerOrWaveClick}
-            className="relative h-[62px] cursor-pointer border-b border-white/[0.08] bg-[#0d1016]"
+            onPointerDown={onDeleteWaveRange ? handleWavePointerDown : undefined}
+            onClick={onDeleteWaveRange ? undefined : handleRulerOrWaveClick}
+            className="relative h-[62px] cursor-crosshair border-b border-white/[0.08] bg-[#0d1016]"
           >
             <span className="pointer-events-none absolute left-2 top-1 z-20 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-              1 · Wave MP3 (แกนหลัก · คลิกตั้งเส้นเวลา)
+              1 · Wave MP3 (คลิกตั้งเวลา · ลากคลุมแล้วกด Delete เพื่อตัดออก)
             </span>
             <canvas ref={waveCanvasRef} className="h-full w-full block" />
+            {waveSelection && waveSelection.endMs - waveSelection.startMs >= 150 && (
+              <div
+                style={{
+                  left: `${(waveSelection.startMs / totalAxisMs) * 100}%`,
+                  width: `${((waveSelection.endMs - waveSelection.startMs) / totalAxisMs) * 100}%`,
+                }}
+                className="absolute inset-y-0 z-20 border-x-2 border-rose-400 bg-rose-500/30 flex items-center justify-center"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center gap-1.5 rounded-md bg-zinc-950/90 border border-rose-400/60 px-2 py-0.5 font-mono text-[10px] text-rose-200 shadow-lg whitespace-nowrap">
+                  <span>
+                    {formatTenths(waveSelection.startMs)}–{formatTenths(waveSelection.endMs)}
+                  </span>
+                  {onDeleteWaveRange && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const { startMs, endMs } = waveSelection;
+                        setWaveSelection(null);
+                        onDeleteWaveRange(startMs, endMs);
+                      }}
+                      className="cursor-pointer rounded bg-rose-500 px-1.5 py-0.5 font-sans font-semibold text-white hover:bg-rose-400"
+                    >
+                      Delete ตัดออก
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* TRACK 2: Chords Track (Drag individual chords OR whole bar OR right-edge stretch) */}

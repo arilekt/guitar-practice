@@ -196,8 +196,8 @@ export async function ocrChordSheetFromImages(params: {
   }
 
   const candidateModels = [
-    "gemini-2.5-flash",
     "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
   ];
   let lastError: unknown = null;
 
@@ -287,8 +287,8 @@ export async function generateChordsWithAI(params: {
   ].join("\n");
 
   const candidateModels = [
-    "gemini-2.5-flash",
     "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
   ];
   let lastError: unknown = null;
 

@@ -20,7 +20,7 @@ interface HorizontalGuitarStageProps {
   nextChord: ChordDefinition | null;
   anchorFingers: Set<string>;
   showNextGhost: boolean;
-  strumSweepDirection: "down" | "up" | null;
+  strumSweepDirection: "down" | "up" | "mute" | null;
   strumSweepKey: number;
   lastPluckedString: number | null;
   synthSettings?: Partial<GuitarSynthSettings>;
@@ -639,6 +639,29 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                   />
                   <polygon points="30,39 18,63 42,63" fill="#22c55e" />
                 </motion.g>
+              ) : strumSweepDirection === "mute" ? (
+                <motion.g
+                  key={`arrow-mute-${strumSweepKey}`}
+                  initial={{ scale: 1.25, opacity: 0.45 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  transition={{ duration: 0.14, ease: "easeOut" }}
+                  style={{ transformOrigin: "30px 106px" }}
+                >
+                  <circle cx={30} cy={106} r={17} fill="#f59e0b" fillOpacity={0.2} stroke="#f59e0b" strokeWidth={2} />
+                  <line x1={21} y1={97} x2={39} y2={115} stroke="#fbbf24" strokeWidth={4.2} strokeLinecap="round" />
+                  <line x1={39} y1={97} x2={21} y2={115} stroke="#fbbf24" strokeWidth={4.2} strokeLinecap="round" />
+                  <text
+                    x={30}
+                    y={144}
+                    textAnchor="middle"
+                    fill="#fbbf24"
+                    fontSize={9}
+                    fontWeight={700}
+                    fontFamily="var(--font-sans), sans-serif"
+                  >
+                    ตบ
+                  </text>
+                </motion.g>
               ) : (
                 <g opacity={0.22}>
                   <line
@@ -1207,40 +1230,55 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
         )}
         </div>
 
-        {/* RIGHT SUB-SECTION: Compact Previous + Prominent Next Chord (Horizontal Diagram) */}
+        {/* RIGHT SUB-SECTION (Desktop) / COMPACT STRIP (Mobile): Prev + Next Chord (smaller than main guitar) */}
         {mode === "chord" && (
-          <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-2.5 flex flex-col justify-between gap-2">
-            {/* Small Previous Chord Row */}
-            <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] pb-1.5 text-[11px] text-zinc-500">
+          <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-2 lg:p-2.5 flex flex-row lg:flex-col items-center lg:items-stretch justify-between gap-2.5">
+            {/* Desktop: Small Previous Chord Row at top */}
+            <div className="hidden lg:flex items-center justify-between gap-2 border-b border-white/[0.06] pb-1.5 text-[11px] text-zinc-500">
               <span>ก่อนหน้า</span>
               <span className="font-mono text-xs font-semibold text-zinc-400">
                 {prevChord ? prevChord.name : "—"}
               </span>
             </div>
 
-            {/* Prominent Next Chord + Horizontal Mini Fretboard */}
-            <div className="flex flex-col justify-center gap-2 flex-1">
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-medium text-zinc-400">คอร์ดถัดไป</span>
-                <span className="font-mono text-3xl font-bold tracking-tight text-amber-400 leading-none">
+            {/* Mobile: Compact left info column (Prev + Next name) */}
+            <div className="flex flex-col justify-center gap-0.5 min-w-0 lg:hidden">
+              <div className="flex items-baseline gap-1.5 text-[10px] text-zinc-500">
+                <span>ก่อนหน้า</span>
+                <span className="font-mono font-semibold text-zinc-400">
+                  {prevChord ? prevChord.name : "—"}
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-[11px] text-zinc-400">ถัดไป</span>
+                <span className="font-mono text-2xl font-bold tracking-tight text-amber-400 leading-none">
                   {nextChord ? nextChord.name : "—"}
                 </span>
               </div>
-
-              {nextChord ? (
-                <div className="rounded-lg border border-white/[0.06] bg-[#13151b] p-1.5">
-                  <MiniHorizontalChordDiagram
-                    chord={nextChord}
-                    anchorFingers={anchorFingers}
-                    synthSettings={synthSettings}
-                  />
-                </div>
-              ) : (
-                <div className="flex flex-1 items-center justify-center rounded-lg border border-white/[0.05] bg-[#13151b]/60 py-6 font-mono text-xs text-zinc-600">
-                  จบเพลง
-                </div>
-              )}
             </div>
+
+            {/* Desktop: Prominent Next Chord header */}
+            <div className="hidden lg:flex items-baseline justify-between gap-2">
+              <span className="text-xs font-medium text-zinc-400">คอร์ดถัดไป</span>
+              <span className="font-mono text-3xl font-bold tracking-tight text-amber-400 leading-none">
+                {nextChord ? nextChord.name : "—"}
+              </span>
+            </div>
+
+            {/* Mini Horizontal Fretboard (small 132px on mobile, full column width on desktop) */}
+            {nextChord ? (
+              <div className="w-[136px] shrink-0 lg:w-full rounded-lg border border-white/[0.06] bg-[#13151b] p-1 lg:p-1.5">
+                <MiniHorizontalChordDiagram
+                  chord={nextChord}
+                  anchorFingers={anchorFingers}
+                  synthSettings={synthSettings}
+                />
+              </div>
+            ) : (
+              <div className="w-[120px] lg:w-full flex items-center justify-center rounded-lg border border-white/[0.05] bg-[#13151b]/60 py-3 lg:py-6 font-mono text-xs text-zinc-600">
+                จบเพลง
+              </div>
+            )}
           </div>
         )}
       </div>
