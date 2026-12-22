@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { withBasePath } from "@/lib/asset-path";
 import { AuthProvider } from "@/lib/auth-context";
+import { PwaRegistrar } from "@/components/PwaRegistrar";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -8,6 +9,14 @@ export const metadata: Metadata = {
   description:
     "Electric Guitar Practice Studio with synced chords, Solo/TAB, vocal removal, tuner, and dual-track recording.",
   manifest: withBasePath("/manifest.json"),
+  icons: {
+    icon: [
+      { url: withBasePath("/icon.svg"), type: "image/svg+xml" },
+      { url: withBasePath("/icon-192.png"), sizes: "192x192", type: "image/png" },
+    ],
+    shortcut: withBasePath("/icon-192.png"),
+    apple: [{ url: withBasePath("/apple-touch-icon.png"), sizes: "180x180", type: "image/png" }],
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
@@ -20,6 +29,7 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
+  viewportFit: "cover",
 };
 
 export default function RootLayout({
@@ -42,6 +52,7 @@ export default function RootLayout({
         />
       </head>
       <body className="min-h-screen bg-[#0b0c0e] text-[#f5f5f4] antialiased selection:bg-amber-500/30 selection:text-amber-200">
+        <PwaRegistrar />
         <AuthProvider>{children}</AuthProvider>
       </body>
     </html>

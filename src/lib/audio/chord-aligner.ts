@@ -277,17 +277,29 @@ function extractChromaFeatures(buffer: AudioBuffer): ChromaFeatures {
     strumAttack[f] = Math.max(0, highMidEnergy[f] - highMidEnergy[f - 1]);
   }
 
-  // Smooth over 3 frames (reduces snare/hi-hat jitter) & L2-normalize each frame
+  // Smooth over 3 frames, suppress broadband rock distortion floor, sharpen peaks, & L2-normalize
   const chroma = new Float32Array(numFrames * 12);
   for (let f = 0; f < numFrames; f++) {
     const fPrev = Math.max(0, f - 1) * 12;
     const fCurr = f * 12;
     const fNext = Math.min(numFrames - 1, f + 1) * 12;
+    let sum = 0;
+    for (let p = 0; p < 12; p++) {
+      const v =
+        0.25 * rawChroma[fPrev + p] +
+        0.5 * rawChroma[fCurr + p] +
+        0.25 * rawChroma[fNext + p];
+      chroma[fCurr + p] = v;
+      sum += v;
+    }
+    // Subtract broadband floor (crucial for distorted rock guitars / cymbals) & square to sharpen true chord tones
+    const floor = (sum / 12) * 0.55;
     let norm = 0;
     for (let p = 0; p < 12; p++) {
-      const v = 0.25 * rawChroma[fPrev + p] + 0.5 * rawChroma[fCurr + p] + 0.25 * rawChroma[fNext + p];
-      chroma[fCurr + p] = v;
-      norm += v * v;
+      const sharpened = Math.max(0, chroma[fCurr + p] - floor);
+      const val = sharpened * sharpened;
+      chroma[fCurr + p] = val;
+      norm += val * val;
     }
     norm = Math.sqrt(norm);
     if (norm > 1e-8) {
@@ -546,29 +558,27 @@ export function alignChordsToAudioBuffer(
     }
   }
 
-  // Duration bounds (adaptive to song length & chord count so every chord can breathe)
+  // Duration bounds (adaptive to song length & chord count so fast Chorus & long Verse chords both fit freely)
   const avgFramesPerChord = activeSpan / M;
-  const beatFrames = (60 / Math.max(45, Math.min(180, bpm))) / hopSec;
   const minDur = Math.max(
-    2,
-    Math.min(Math.floor(avgFramesPerChord * 0.35), Math.round(beatFrames * 0.85))
+    4, // ~185ms absolute floor
+    Math.min(Math.floor(avgFramesPerChord * 0.22), Math.round(0.42 / hopSec))
   );
   const maxDur = Math.min(
     T,
     Math.max(
-      Math.ceil(avgFramesPerChord * 4.2),
-      Math.round(14 / hopSec) // up to ~14s for long solo/interlude gaps
+      Math.ceil(avgFramesPerChord * 5.0),
+      Math.round(16 / hopSec) // up to ~16s for long intro/solo/interlude gaps
     )
   );
   const targetLogDur = Math.log(Math.max(minDur + 1, avgFramesPerChord));
 
-  // Precompute duration penalty for d in [minDur..maxDur]
+  // Precompute PER-CHORD duration penalty (NOT multiplied by d, so long 4-8s Verse chords
+  // are never artificially crushed into fast 1-1.5s Chorus chords!)
   const durPenalty = new Float32Array(maxDur + 1);
   for (let d = minDur; d <= maxDur; d++) {
     const logRatio = Math.log(d) - targetLogDur;
-    // Gentle Gaussian prior in log-duration space: lets 2-beat & 4-bar chords happen freely
-    // when chroma agrees, while preventing degenerate 0.2s collapses.
-    durPenalty[d] = 0.085 * logRatio * logRatio * d;
+    durPenalty[d] = 0.55 * logRatio * logRatio;
   }
 
   // DP tables: dp[i * stride + t] = best total score placing chords 0..i ending at frame t

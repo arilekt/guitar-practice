@@ -1,18 +1,31 @@
 {
-  "name": "Guitar Blueprint Studio",
+  "name": "Guitar Studio — Practice, Sync & Record",
   "short_name": "Guitar Studio",
-  "description": "Technical Blueprint Guitar Practice, Tap-to-Sync & Dual-Track Recording Studio",
+  "description": "Electric Guitar Practice Studio with synced chords, Solo/TAB, vocal removal, tuner, and dual-track recording.",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
-  "background_color": "#081e4a",
-  "theme_color": "#081e4a",
+  "background_color": "#0b0c0e",
+  "theme_color": "#0b0c0e",
   "orientation": "any",
   "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
     {
       "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

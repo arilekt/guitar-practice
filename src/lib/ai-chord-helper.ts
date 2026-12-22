@@ -196,9 +196,8 @@ export async function ocrChordSheetFromImages(params: {
   }
 
   const candidateModels = [
-    "gemini-3-flash-preview",
     "gemini-2.5-flash",
-    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
   ];
   let lastError: unknown = null;
 
@@ -252,7 +251,12 @@ export async function ocrChordSheetFromImages(params: {
   }
 
   const msg = lastError instanceof Error ? lastError.message : String(lastError ?? "");
-  const shortReason = msg.length > 140 ? `${msg.slice(0, 140)}...` : msg;
+  if (msg.includes("401") || msg.toLowerCase().includes("app check")) {
+    throw new Error(
+      "ติด Firebase App Check บน localhost (เปิด F12 Console ก๊อป App Check debug token ไปเพิ่มใน Firebase Console -> App Check -> Manage debug tokens หรือทดสอบบน arilekt.github.io)"
+    );
+  }
+  const shortReason = msg.length > 180 ? `${msg.slice(0, 180)}...` : msg;
   throw new Error(`OCR อ่านรูปคอร์ดไม่สำเร็จ: ${shortReason || "unknown error"}`);
 }
 
@@ -283,9 +287,8 @@ export async function generateChordsWithAI(params: {
   ].join("\n");
 
   const candidateModels = [
-    "gemini-3-flash-preview",
     "gemini-2.5-flash",
-    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
   ];
   let lastError: unknown = null;
 

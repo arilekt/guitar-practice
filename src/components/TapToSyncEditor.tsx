@@ -689,13 +689,14 @@ export function TapToSyncEditor({
             type="button"
             onClick={() =>
               setZoom((z) => {
+                if (z > 10) return Math.max(10, z - 2);
                 if (z > 4) return Math.max(4, z - 2);
                 if (z > 2) return Math.max(2, z - 1);
                 return Math.max(1, Number((z - 0.5).toFixed(1)));
               })
             }
             className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-1.5 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="Zoom Out (1x - 10x)"
+            title="Zoom Out (1x - 20x)"
           >
             <ZoomOut className="h-3.5 w-3.5" />
           </button>
@@ -706,11 +707,11 @@ export function TapToSyncEditor({
               setZoom((z) => {
                 if (z < 2) return Math.min(2, Number((z + 0.5).toFixed(1)));
                 if (z < 4) return Math.min(4, z + 1);
-                return Math.min(10, z + 2);
+                return Math.min(20, z + 2);
               })
             }
             className="cursor-pointer rounded-lg border border-white/10 bg-[#1b1e24] p-1.5 text-zinc-300 hover:border-white/25 hover:text-white transition-colors"
-            title="Zoom In (สูงสุด 10x)"
+            title="Zoom In (สูงสุด 20x)"
           >
             <ZoomIn className="h-3.5 w-3.5" />
           </button>

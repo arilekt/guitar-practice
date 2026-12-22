@@ -505,7 +505,7 @@ export function MultiTrackSyncTimeline({
 
   const rulerTicks = useMemo(() => {
     const stepMs =
-      zoom >= 7 ? 2000 : zoom >= 4 ? 5000 : zoom >= 2.5 ? 10000 : zoom >= 1.5 ? 15000 : 30000;
+      zoom >= 14 ? 1000 : zoom >= 7 ? 2000 : zoom >= 4 ? 5000 : zoom >= 2.5 ? 10000 : zoom >= 1.5 ? 15000 : 30000;
     const ticks: number[] = [];
     for (let t = 0; t <= totalAxisMs; t += stepMs) {
       ticks.push(t);
