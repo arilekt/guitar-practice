@@ -1331,8 +1331,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                     key={line.lineIndex}
                     ref={isActive ? activeLineContainerRef : undefined}
                     onClick={() => firstEv && handleSeekMs(firstEv.timestampMs)}
-                    className={`cursor-pointer rounded-2xl px-4 py-2 text-center transition-all duration-300 ${opacityClass} ${
-                      isActive ? "scale-[1.02]" : "hover:opacity-80"
+                    className={`cursor-pointer rounded-2xl px-2 sm:px-4 py-1.5 sm:py-2 text-center transition-all duration-300 ${opacityClass} ${
+                      isActive ? "sm:scale-[1.02]" : "hover:opacity-80"
                     }`}
                   >
                     <div
@@ -1375,7 +1375,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                         return (
                           <span
                             key={`${line.lineIndex}-${seg.segmentIndex}`}
-                            className="inline-flex flex-col items-start"
+                            className="inline-flex flex-col items-start max-w-full"
                           >
                             {displayChord && ev && (
                               <button
@@ -1384,11 +1384,11 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                                   e.stopPropagation();
                                   handleChordPillClick(ev.timestampMs);
                                 }}
-                                className={`cursor-pointer mb-1.5 rounded-md font-mono font-bold transition-colors ${
+                                className={`cursor-pointer mb-1 rounded-md font-mono font-bold transition-colors ${
                                   isCurrentPill
-                                    ? "bg-amber-400 text-zinc-950 text-base sm:text-lg px-2.5 py-0.5"
+                                    ? "bg-amber-400 text-zinc-950 text-sm sm:text-lg px-2 sm:px-2.5 py-0.5"
                                     : isActive
-                                    ? "bg-[#232730] text-amber-300 text-sm px-2 py-0.5"
+                                    ? "bg-[#232730] text-amber-300 text-xs sm:text-sm px-1.5 sm:px-2 py-0.5"
                                     : "text-zinc-400 text-xs sm:text-sm px-1"
                                 }`}
                               >
@@ -1403,12 +1403,12 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                                     }
                                   : undefined
                               }
-                              className={`whitespace-pre ${
+                              className={`whitespace-pre-wrap break-words max-w-full text-left ${
                                 isActive
-                                  ? "lyric-sweep text-3xl sm:text-4xl font-bold tracking-tight"
+                                  ? "lyric-sweep text-xl sm:text-3xl lg:text-4xl font-bold tracking-tight"
                                   : absDist === 1
-                                  ? "text-xl sm:text-2xl font-medium text-stone-200"
-                                  : "text-lg sm:text-xl text-zinc-400"
+                                  ? "text-base sm:text-xl lg:text-2xl font-medium text-stone-200"
+                                  : "text-sm sm:text-lg lg:text-xl text-zinc-400"
                               }`}
                               style={
                                 isActive
