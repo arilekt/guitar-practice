@@ -639,6 +639,22 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       if (!cancelled) setCloudMediaStatus(msg);
     }).then(async (asset) => {
       if (cancelled) return;
+      if (asset?.syncMeta) {
+        if (
+          typeof asset.syncMeta.scoreOffsetMs === "number" &&
+          Number.isFinite(asset.syncMeta.scoreOffsetMs)
+        ) {
+          const rounded = Math.round(asset.syncMeta.scoreOffsetMs);
+          setScoreOffsetMs(rounded);
+          scoreOffsetMsRef.current = rounded;
+        }
+        if (asset.syncMeta.strumPattern) {
+          setStrumPatternId(asset.syncMeta.strumPattern as StrumPatternId);
+        }
+        if (asset.syncMeta.sectionStrums && Object.keys(asset.syncMeta.sectionStrums).length > 0) {
+          setSectionStrums(asset.syncMeta.sectionStrums);
+        }
+      }
       let backingBlob = asset?.backingTrackBlob ?? null;
 
       if (!backingBlob && song.title.includes("แพ้ทาง")) {
@@ -1947,7 +1963,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                         <input
                           type="range"
                           min={0}
-                          max={1.3}
+                          max={2.0}
                           step={0.05}
                           value={synthVolume}
                           onChange={(e) => setSynthVolume(parseFloat(e.target.value))}
@@ -2066,23 +2082,32 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                           return (
                             <div
                               key={t.trackId}
-                              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                              onClick={() => {
+                                setSoloTrackId(null);
+                                setMutedTracks((prev) => ({
+                                  ...prev,
+                                  [t.trackId]: !prev[t.trackId],
+                                }));
+                              }}
+                              className={`cursor-pointer flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 transition-colors ${
                                 isSolo
                                   ? "border-sky-400/70 bg-sky-500/15 text-sky-100"
                                   : isActive
-                                  ? "border-white/10 bg-[#0e1013] text-stone-200"
-                                  : "border-white/[0.05] bg-[#0b0c0e] text-zinc-500"
+                                  ? "border-emerald-500/35 bg-emerald-500/[0.08] text-stone-100 hover:border-emerald-400/60"
+                                  : "border-white/[0.05] bg-[#0b0c0e] text-zinc-500 hover:border-white/15"
                               }`}
+                              title="คลิกเพื่อเปิด/ปิดแทร็กนี้ (เลือกผสมหลายชิ้นได้)"
                             >
                               <span className="truncate font-medium">{t.name}</span>
                               <div className="flex items-center gap-1 shrink-0">
                                 <button
                                   type="button"
-                                  onClick={() =>
+                                  onClick={(e) => {
+                                    e.stopPropagation();
                                     setSoloTrackId((prev) =>
                                       prev === t.trackId ? null : t.trackId
-                                    )
-                                  }
+                                    );
+                                  }}
                                   className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition-colors ${
                                     isSolo
                                       ? "bg-sky-500 text-zinc-950"
@@ -2094,7 +2119,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => {
+                                  onClick={(e) => {
+                                    e.stopPropagation();
                                     setSoloTrackId(null);
                                     setMutedTracks((prev) => ({
                                       ...prev,

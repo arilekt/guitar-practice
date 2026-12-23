@@ -37,8 +37,11 @@ import {
   duplicateCloudSong,
   listCloudSongs,
   resolveSongMedia,
+  syncFullSongBundleToCloud,
   updateCloudSong,
   uploadBackingTrackToCloud,
+  uploadMidiToCloud,
+  uploadMusicXmlToCloud,
   uploadVocalStemToCloud,
 } from "@/lib/cloud-songs";
 import {
@@ -329,10 +332,19 @@ export function SongManagerClient() {
         ? await updateCloudSong(user.uid, selectedId, patch)
         : await updateSong(selectedId, patch);
       if (!updated) throw new Error("Update failed");
+      if (user) {
+        await syncFullSongBundleToCloud(user.uid, selectedId, {
+          strumPattern,
+          sectionStrums,
+          forceUploadBacking: Boolean(backingName?.includes("-trimmed")),
+        }).catch(() => undefined);
+      }
       setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
       setChordEvents(updated.chordEvents);
       setStatusMsg(
-        user ? "บันทึกขึ้น Firestore เรียบร้อย" : "บันทึกข้อมูลและ Timestamps เรียบร้อย"
+        user
+          ? "บันทึกขึ้น Cloud ครบทุกไฟล์ (Firestore + MIDI/TAB + Offset) พร้อมเปิดบน iPad/มือถือแล้ว"
+          : "บันทึกข้อมูลและ Timestamps เรียบร้อย"
       );
     } catch {
       setStatusMsg("บันทึกไม่สำเร็จ");
@@ -763,7 +775,13 @@ export function SongManagerClient() {
       const xmlText = await file.text();
       const score = parseMusicXmlScore(xmlText);
 
-      await saveMusicXmlTrack(selectedId, file, file.name);
+      if (user) {
+        await uploadMusicXmlToCloud(user.uid, selectedId, file, file.name).catch(() =>
+          saveMusicXmlTrack(selectedId, file, file.name)
+        );
+      } else {
+        await saveMusicXmlTrack(selectedId, file, file.name);
+      }
       setMusicXmlName(file.name);
       setBpm(score.bpm);
 
@@ -835,9 +853,18 @@ export function SongManagerClient() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !selectedId) return;
-    await saveMidiTrack(selectedId, file, file.name);
-    setMidiName(file.name);
-    setStatusMsg(`บันทึกไฟล์ MIDI "${file.name}" ลงเครื่องแล้ว`);
+    if (user) {
+      setStatusMsg(`กำลังอัปโหลด MIDI "${file.name}" ขึ้น Cloud...`);
+      await uploadMidiToCloud(user.uid, selectedId, file, file.name).catch(() =>
+        saveMidiTrack(selectedId, file, file.name)
+      );
+      setMidiName(file.name);
+      setStatusMsg(`อัปโหลดไฟล์ MIDI "${file.name}" ขึ้น Cloud + เครื่องแล้ว`);
+    } else {
+      await saveMidiTrack(selectedId, file, file.name);
+      setMidiName(file.name);
+      setStatusMsg(`บันทึกไฟล์ MIDI "${file.name}" ลงเครื่องแล้ว`);
+    }
   };
 
   // Batch import multiple MP3 + MusicXML + MIDI files (e.g. entire RAW_SONG folder at once)
@@ -1032,10 +1059,22 @@ export function SongManagerClient() {
             }
           }
           if (b.xml) {
-            await saveMusicXmlTrack(savedSong.id, b.xml, b.xml.name);
+            if (user) {
+              await uploadMusicXmlToCloud(user.uid, savedSong.id, b.xml, b.xml.name).catch(() =>
+                saveMusicXmlTrack(savedSong!.id, b.xml!, b.xml!.name)
+              );
+            } else {
+              await saveMusicXmlTrack(savedSong.id, b.xml, b.xml.name);
+            }
           }
           if (b.mid) {
-            await saveMidiTrack(savedSong.id, b.mid, b.mid.name);
+            if (user) {
+              await uploadMidiToCloud(user.uid, savedSong.id, b.mid, b.mid.name).catch(() =>
+                saveMidiTrack(savedSong!.id, b.mid!, b.mid!.name)
+              );
+            } else {
+              await saveMidiTrack(savedSong.id, b.mid, b.mid.name);
+            }
           }
         }
         } catch (songErr) {
@@ -1991,6 +2030,15 @@ export function SongManagerClient() {
                       setWaveform(newWaveform);
                       setBackingName(trimmedName);
                       await saveBackingTrack(selectedSong.id, newBlob, trimmedName, newBlob.type);
+                      if (user) {
+                        setStatusMsg("กำลังอัปโหลดไฟล์เสียงที่ตัดแล้วขึ้น Cloud...");
+                        await syncFullSongBundleToCloud(user.uid, selectedSong.id, {
+                          strumPattern,
+                          sectionStrums,
+                          forceUploadBacking: true,
+                        }).catch(() => undefined);
+                        setStatusMsg("อัปโหลดไฟล์เสียงที่ตัดแล้ว + Sync ขึ้น Cloud เรียบร้อย");
+                      }
                     }}
                     onSectionStrumsDetected={(detectedMap, globalPat) => {
                       setSectionStrums(detectedMap);

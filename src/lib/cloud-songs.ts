@@ -20,6 +20,8 @@ import {
   deleteLocalMedia,
   getLocalMedia,
   saveBackingTrack,
+  saveMidiTrack,
+  saveMusicXmlTrack,
   saveVocalStem,
 } from "@/lib/local-db";
 import type { LocalMediaAsset, MediaType, Song, SongInput } from "@/types/studio";
@@ -268,9 +270,14 @@ export async function deleteCloudSong(uid: string, songId: string): Promise<bool
 
   const storage = getFirebaseStorage();
   if (storage) {
-    const paths = [existing.backingStoragePath, existing.vocalStoragePath].filter(
-      (p): p is string => Boolean(p)
-    );
+    const uid = existing.ownerId;
+    const paths = [
+      existing.backingStoragePath,
+      existing.vocalStoragePath,
+      uid ? `guitar-practice/${uid}/${songId}/midi` : null,
+      uid ? `guitar-practice/${uid}/${songId}/musicxml` : null,
+      uid ? `guitar-practice/${uid}/${songId}/meta.json` : null,
+    ].filter((p): p is string => Boolean(p));
     await Promise.allSettled(paths.map((p) => deleteObject(ref(storage, p))));
   }
 
@@ -356,30 +363,206 @@ export async function uploadVocalStemToCloud(
   return { storagePath };
 }
 
+export interface CloudSyncMeta {
+  scoreOffsetMs?: number;
+  lyricOffsetMs?: number;
+  strumPattern?: string;
+  sectionStrums?: Song["sectionStrums"];
+  midiFileName?: string;
+  musicXmlFileName?: string;
+  backingUpdatedAt?: number;
+  updatedAt: number;
+}
+
+export async function uploadMidiToCloud(
+  uid: string,
+  songId: string,
+  file: Blob,
+  fileName: string
+): Promise<string> {
+  await saveMidiTrack(songId, file, fileName);
+  const storage = getFirebaseStorage();
+  if (!storage) throw new Error("Firebase Storage is not configured");
+  const storagePath = `guitar-practice/${uid}/${songId}/midi`;
+  await uploadBytes(ref(storage, storagePath), file, {
+    contentType: "audio/midi",
+    customMetadata: { originalName: fileName },
+  });
+  return storagePath;
+}
+
+export async function uploadMusicXmlToCloud(
+  uid: string,
+  songId: string,
+  file: Blob,
+  fileName: string
+): Promise<string> {
+  await saveMusicXmlTrack(songId, file, fileName);
+  const storage = getFirebaseStorage();
+  if (!storage) throw new Error("Firebase Storage is not configured");
+  const storagePath = `guitar-practice/${uid}/${songId}/musicxml`;
+  await uploadBytes(ref(storage, storagePath), file, {
+    contentType: "application/xml",
+    customMetadata: { originalName: fileName },
+  });
+  return storagePath;
+}
+
 /**
- * Local-first media resolver:
- * 1. Returns IndexedDB cached blobs immediately if present (0 Firebase egress).
- * 2. If missing on this device (e.g. opened on mobile) and cloud storage path exists,
- *    downloads ONCE from Firebase Storage, caches into IndexedDB, and returns it.
+ * Uploads the complete per-song sync bundle (MIDI, MusicXML, sync offsets, section strums,
+ * and trimmed backing audio if modified) to Firebase Storage so iPad / Mobile gets the exact final version.
+ */
+export async function syncFullSongBundleToCloud(
+  uid: string,
+  songId: string,
+  opts?: {
+    strumPattern?: string;
+    sectionStrums?: Song["sectionStrums"];
+    forceUploadBacking?: boolean;
+  }
+): Promise<void> {
+  const storage = getFirebaseStorage();
+  if (!storage) return;
+
+  const local = await getLocalMedia(songId);
+  const scoreOffsetRaw =
+    typeof window !== "undefined"
+      ? window.localStorage.getItem(`guitar-studio-score-offset-${songId}`)
+      : null;
+  const lyricOffsetRaw =
+    typeof window !== "undefined"
+      ? window.localStorage.getItem(`guitar-studio-lyric-offset-${songId}`)
+      : null;
+
+  const scoreOffsetMs = scoreOffsetRaw ? parseInt(scoreOffsetRaw, 10) : 0;
+  const lyricOffsetMs = lyricOffsetRaw ? parseInt(lyricOffsetRaw, 10) : 0;
+
+  const tasks: Promise<unknown>[] = [];
+
+  if (local?.midiBlob) {
+    tasks.push(
+      uploadBytes(ref(storage, `guitar-practice/${uid}/${songId}/midi`), local.midiBlob, {
+        contentType: "audio/midi",
+        customMetadata: { originalName: local.midiName ?? "track.mid" },
+      })
+    );
+  }
+
+  if (local?.musicXmlBlob) {
+    tasks.push(
+      uploadBytes(
+        ref(storage, `guitar-practice/${uid}/${songId}/musicxml`),
+        local.musicXmlBlob,
+        {
+          contentType: "application/xml",
+          customMetadata: { originalName: local.musicXmlName ?? "score.musicxml" },
+        }
+      )
+    );
+  }
+
+  let backingUpdatedAt: number | undefined;
+  if (opts?.forceUploadBacking && local?.backingTrackBlob) {
+    backingUpdatedAt = Date.now();
+    const mime = local.backingTrackMime || local.backingTrackBlob.type || "audio/wav";
+    tasks.push(
+      uploadBytes(
+        ref(storage, `guitar-practice/${uid}/${songId}/backing`),
+        local.backingTrackBlob,
+        {
+          contentType: mime,
+          customMetadata: { originalName: local.backingTrackName ?? "backing-trimmed.wav" },
+        }
+      )
+    );
+  }
+
+  const meta: CloudSyncMeta = {
+    scoreOffsetMs: Number.isFinite(scoreOffsetMs) ? scoreOffsetMs : 0,
+    lyricOffsetMs: Number.isFinite(lyricOffsetMs) ? lyricOffsetMs : 0,
+    strumPattern: opts?.strumPattern,
+    sectionStrums: opts?.sectionStrums,
+    midiFileName: local?.midiName,
+    musicXmlFileName: local?.musicXmlName,
+    backingUpdatedAt,
+    updatedAt: Date.now(),
+  };
+
+  const metaBlob = new Blob([JSON.stringify(meta)], { type: "application/json" });
+  tasks.push(
+    uploadBytes(ref(storage, `guitar-practice/${uid}/${songId}/meta.json`), metaBlob, {
+      contentType: "application/json",
+    })
+  );
+
+  await Promise.allSettled(tasks);
+}
+
+/**
+ * Local-first media resolver (with full PC -> iPad/Mobile Cloud Sync):
+ * 1. Syncs lightweight meta.json (scoreOffsetMs, lyricOffsetMs, sectionStrums, backingUpdatedAt).
+ * 2. Downloads missing MP3, Vocal Stem, MIDI (.mid), and MusicXML (.musicxml) from Firebase Storage
+ *    and caches them in IndexedDB (0 repeat Firebase egress).
  */
 export async function resolveSongMedia(
   song: Song,
   onStatus?: (msg: string | null) => void
-): Promise<LocalMediaAsset | undefined> {
+): Promise<(LocalMediaAsset & { syncMeta?: CloudSyncMeta }) | undefined> {
   const local = await getLocalMedia(song.id);
   const storage = getFirebaseStorage();
+  const uid = song.ownerId;
 
   let backingBlob = local?.backingTrackBlob;
   let backingName = local?.backingTrackName ?? song.backingFileName ?? undefined;
   let backingMime = local?.backingTrackMime ?? song.backingMime ?? undefined;
   let vocalBlob = local?.vocalStemBlob;
   let vocalName = local?.vocalStemName ?? song.vocalFileName ?? undefined;
+  let midiBlob = local?.midiBlob;
+  let midiName = local?.midiName;
+  let musicXmlBlob = local?.musicXmlBlob;
+  let musicXmlName = local?.musicXmlName;
+  let syncMeta: CloudSyncMeta | undefined;
 
-  if (!backingBlob && song.backingStoragePath && storage) {
+  // 1. Fetch Cloud sync metadata (offsets, section strums, trimmed backing timestamp)
+  if (uid && storage) {
+    try {
+      const metaBlob = await getBlob(ref(storage, `guitar-practice/${uid}/${song.id}/meta.json`));
+      const text = await metaBlob.text();
+      syncMeta = JSON.parse(text) as CloudSyncMeta;
+
+      if (typeof window !== "undefined") {
+        if (typeof syncMeta.scoreOffsetMs === "number" && Number.isFinite(syncMeta.scoreOffsetMs)) {
+          window.localStorage.setItem(
+            `guitar-studio-score-offset-${song.id}`,
+            String(Math.round(syncMeta.scoreOffsetMs))
+          );
+        }
+        if (typeof syncMeta.lyricOffsetMs === "number" && Number.isFinite(syncMeta.lyricOffsetMs)) {
+          window.localStorage.setItem(
+            `guitar-studio-lyric-offset-${song.id}`,
+            String(Math.round(syncMeta.lyricOffsetMs))
+          );
+        }
+        if (syncMeta.strumPattern || syncMeta.sectionStrums) {
+          saveLocalStrumMeta(song.id, syncMeta.strumPattern, syncMeta.sectionStrums);
+        }
+      }
+      if (syncMeta.midiFileName) midiName = syncMeta.midiFileName;
+      if (syncMeta.musicXmlFileName) musicXmlName = syncMeta.musicXmlFileName;
+    } catch {
+      // meta.json may not exist yet for older songs
+    }
+  }
+
+  const cloudBackingIsNewer =
+    Boolean(syncMeta?.backingUpdatedAt) &&
+    (!local?.updatedAt || (syncMeta?.backingUpdatedAt ?? 0) > local.updatedAt);
+
+  if ((!backingBlob || cloudBackingIsNewer) && song.backingStoragePath && storage) {
     try {
       onStatus?.("กำลังโหลด Backing Track จาก Cloud มาเก็บในเครื่อง...");
       const downloaded = await getBlob(ref(storage, song.backingStoragePath));
-      const mime = backingMime || downloaded.type || "audio/mpeg";
+      const mime = downloaded.type || backingMime || "audio/mpeg";
       const name = backingName || "Backing Track";
       await saveBackingTrack(song.id, downloaded, name, mime);
       backingBlob = downloaded;
@@ -404,7 +587,39 @@ export async function resolveSongMedia(
     }
   }
 
-  if (!backingBlob && !vocalBlob) return local;
+  if (!midiBlob && uid && storage && (syncMeta?.midiFileName || !local)) {
+    try {
+      onStatus?.("กำลังโหลดไฟล์ MIDI จาก Cloud...");
+      const downloaded = await getBlob(ref(storage, `guitar-practice/${uid}/${song.id}/midi`));
+      const name = midiName || "track.mid";
+      await saveMidiTrack(song.id, downloaded, name);
+      midiBlob = downloaded;
+      midiName = name;
+    } catch {
+      // No MIDI uploaded for this song
+    } finally {
+      onStatus?.(null);
+    }
+  }
+
+  if (!musicXmlBlob && uid && storage && (syncMeta?.musicXmlFileName || !local)) {
+    try {
+      onStatus?.("กำลังโหลดไฟล์ TAB/MusicXML จาก Cloud...");
+      const downloaded = await getBlob(ref(storage, `guitar-practice/${uid}/${song.id}/musicxml`));
+      const name = musicXmlName || "score.musicxml";
+      await saveMusicXmlTrack(song.id, downloaded, name);
+      musicXmlBlob = downloaded;
+      musicXmlName = name;
+    } catch {
+      // No MusicXML uploaded for this song
+    } finally {
+      onStatus?.(null);
+    }
+  }
+
+  if (!backingBlob && !vocalBlob && !midiBlob && !musicXmlBlob && !syncMeta) {
+    return local;
+  }
 
   return {
     ...local,
@@ -414,6 +629,11 @@ export async function resolveSongMedia(
     backingTrackMime: backingMime,
     vocalStemBlob: vocalBlob,
     vocalStemName: vocalName,
+    midiBlob,
+    midiName,
+    musicXmlBlob,
+    musicXmlName,
+    syncMeta,
     updatedAt: Date.now(),
   };
 }
