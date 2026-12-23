@@ -189,6 +189,8 @@ export function TapToSyncEditor({
     return Number.isFinite(n) ? n : 0;
   });
   const midiPlayerRef = useRef<BandScorePlayer | null>(null);
+  const midiOffsetMsRef = useRef(midiOffsetMs);
+  midiOffsetMsRef.current = midiOffsetMs;
 
   const pushHistory = useCallback(
     (snapshot: ChordEvent[], includeWave = false) => {
@@ -280,19 +282,28 @@ export function TapToSyncEditor({
     };
   }, [songId]);
 
-  // Sync independent MIDI audio toggle & volume in Edit Sync (can play alongside MP3 to compare sync!)
+  // Live volume & playbackRate updates without restarting MIDI playback
+  useEffect(() => {
+    midiPlayerRef.current?.setVolume(midiVolume);
+  }, [midiVolume]);
+
+  useEffect(() => {
+    midiPlayerRef.current?.setPlaybackRate(playbackRate);
+  }, [playbackRate]);
+
+  // Start / pause MIDI playback cleanly when play state or toggle changes
   useEffect(() => {
     const bp = midiPlayerRef.current;
     if (!bp || midiMiniNotes.length === 0) return;
-    bp.setPlaybackRate(playbackRate);
     bp.setVolume(midiVolume);
+    bp.setPlaybackRate(playbackRate);
     if (isPlaying && midiAudioEnabled) {
-      void bp.play(currentMs - midiOffsetMs, playbackRate);
+      void bp.play(currentMs - midiOffsetMsRef.current, playbackRate);
     } else {
       bp.pause();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, midiAudioEnabled, playbackRate, midiVolume, midiMiniNotes.length, midiOffsetMs]);
+  }, [isPlaying, midiAudioEnabled, midiMiniNotes.length]);
   const prevWaveBackupRef = useRef<{ blob: Blob; waveform: WaveformData | null } | null>(null);
 
   const lastStrummedEventIdRef = useRef<string | null>(null);
@@ -417,7 +428,10 @@ export function TapToSyncEditor({
 
   useEffect(() => {
     const engine = new BackingAudioEngine({
-      onTimeUpdate: (ms) => setCurrentMs(ms),
+      onTimeUpdate: (ms) => {
+        setCurrentMs(ms);
+        midiPlayerRef.current?.syncClock(ms - midiOffsetMsRef.current);
+      },
       onEnded: () => setIsPlaying(false),
     });
     engineRef.current = engine;
@@ -510,6 +524,7 @@ export function TapToSyncEditor({
     timerBaseMsRef.current = clamped;
     timerStartRef.current = performance.now();
     engineRef.current?.seekMs(clamped);
+    midiPlayerRef.current?.syncClock(clamped - midiOffsetMsRef.current);
   };
 
   const getLiveMs = useCallback(() => {

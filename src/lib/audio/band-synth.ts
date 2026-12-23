@@ -44,7 +44,7 @@ export class BandScorePlayer {
   setVolume(vol: number) {
     this.masterVolume = Math.max(0, Math.min(2.5, vol));
     if (this.bandGain && this.ctx) {
-      this.bandGain.gain.setTargetAtTime(this.masterVolume * 1.9, this.ctx.currentTime, 0.02);
+      this.bandGain.gain.setTargetAtTime(this.masterVolume * 3.2, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -70,8 +70,15 @@ export class BandScorePlayer {
     this.ctx = ctx;
     if (!this.bandGain) {
       this.bandGain = ctx.createGain();
-      this.bandGain.gain.value = this.masterVolume * 1.9;
-      this.bandGain.connect(ctx.destination);
+      this.bandGain.gain.value = this.masterVolume * 3.2;
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -3;
+      limiter.knee.value = 6;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.08;
+      this.bandGain.connect(limiter);
+      limiter.connect(ctx.destination);
     }
     if (this.rhythmInst && this.leadInst && this.bassInst) return;
     if (this.loadingPromise) {
@@ -82,9 +89,9 @@ export class BandScorePlayer {
     const dest = this.bandGain;
     this.loadingPromise = (async () => {
       const [rhythm, lead, bass] = await Promise.all([
-        new Soundfont(ctx, { instrument: "acoustic_guitar_steel", kit: "FluidR3_GM", destination: dest }).load,
-        new Soundfont(ctx, { instrument: "overdriven_guitar", kit: "FluidR3_GM", destination: dest }).load,
-        new Soundfont(ctx, { instrument: "electric_bass_finger", kit: "FluidR3_GM", destination: dest }).load,
+        new Soundfont(ctx, { instrument: "acoustic_guitar_steel", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
+        new Soundfont(ctx, { instrument: "overdriven_guitar", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
+        new Soundfont(ctx, { instrument: "electric_bass_finger", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
       ]);
       this.rhythmInst = rhythm;
       this.leadInst = lead;
@@ -126,7 +133,7 @@ export class BandScorePlayer {
       gain.gain.setValueAtTime(vol * 0.9, when);
       gain.gain.exponentialRampToValueAtTime(0.001, when + 0.16);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this.bandGain ?? ctx.destination);
       osc.start(when);
       osc.stop(when + 0.17);
       return;
@@ -150,7 +157,7 @@ export class BandScorePlayer {
       gain.gain.exponentialRampToValueAtTime(0.001, when + 0.12);
       src.connect(bp);
       bp.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this.bandGain ?? ctx.destination);
       src.start(when);
       return;
     }
@@ -174,7 +181,7 @@ export class BandScorePlayer {
     gain.gain.exponentialRampToValueAtTime(0.001, when + dur);
     src.connect(hp);
     hp.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this.bandGain ?? ctx.destination);
     src.start(when);
   }
 
@@ -198,7 +205,7 @@ export class BandScorePlayer {
     gain.gain.exponentialRampToValueAtTime(0.001, when + dur);
     src.connect(bp);
     bp.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this.bandGain ?? ctx.destination);
     src.start(when);
   }
 
