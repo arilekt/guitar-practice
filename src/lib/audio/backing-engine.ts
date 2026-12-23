@@ -147,8 +147,11 @@ export class BackingAudioEngine {
   }
 
   private async ensureGraph(): Promise<GainNode | null> {
-    if (!this.audioEl) return null;
+    const audioEl = this.audioEl;
+    if (!audioEl) return null;
     const ctx = await unlockAudioContext();
+    // Bail if disposed or replaced while awaiting unlockAudioContext
+    if (this.audioEl !== audioEl) return null;
     this.ctx = ctx;
 
     if (!this.masterBus) {
@@ -158,44 +161,57 @@ export class BackingAudioEngine {
     }
 
     if (!this.sourceNode) {
-      this.sourceNode = ctx.createMediaElementSource(this.audioEl);
-      this.backingGain = ctx.createGain();
-      this.backingGain.gain.value = this.pendingBackingVolume;
-
-      try {
-        if (!this.workletLoaded && ctx.audioWorklet) {
+      // Load AudioWorklet module BEFORE creating/connecting nodes so async yield cannot race with dispose/load
+      if (!this.workletLoaded && ctx.audioWorklet) {
+        try {
           await ctx.audioWorklet.addModule(withBasePath("/worklets/vocal-remover-processor.js"));
           this.workletLoaded = true;
+        } catch {
+          // Fallback to direct connection without vocal remover worklet
         }
-        if (this.workletLoaded) {
-          this.workletNode = new AudioWorkletNode(ctx, "vocal-remover-processor", {
-            numberOfInputs: 1,
-            numberOfOutputs: 1,
-            outputChannelCount: [2],
-          });
-          this.setVocalRemoval(
-            this.pendingVocalCut.amount,
-            this.pendingVocalCut.lowCutHz,
-            this.pendingVocalCut.highCutHz
-          );
-          this.sourceNode.connect(this.workletNode);
-          this.workletNode.connect(this.backingGain);
-        } else {
-          this.sourceNode.connect(this.backingGain);
-        }
-      } catch {
-        this.sourceNode.connect(this.backingGain);
       }
+      if (this.audioEl !== audioEl || !this.masterBus) return null;
+      if (!this.sourceNode) {
+        const source = ctx.createMediaElementSource(audioEl);
+        const backingGain = ctx.createGain();
+        backingGain.gain.value = this.pendingBackingVolume;
+        this.sourceNode = source;
+        this.backingGain = backingGain;
 
-      this.backingGain.connect(this.masterBus);
+        try {
+          if (this.workletLoaded) {
+            const worklet = new AudioWorkletNode(ctx, "vocal-remover-processor", {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [2],
+            });
+            this.workletNode = worklet;
+            this.setVocalRemoval(
+              this.pendingVocalCut.amount,
+              this.pendingVocalCut.lowCutHz,
+              this.pendingVocalCut.highCutHz
+            );
+            source.connect(worklet);
+            worklet.connect(backingGain);
+          } else {
+            source.connect(backingGain);
+          }
+        } catch {
+          source.connect(backingGain);
+        }
+
+        backingGain.connect(this.masterBus);
+      }
     }
 
-    if (this.vocalEl && !this.vocalSourceNode) {
-      this.vocalSourceNode = ctx.createMediaElementSource(this.vocalEl);
-      this.vocalGain = ctx.createGain();
-      this.vocalGain.gain.value = this.pendingVocalStemVolume;
-      this.vocalSourceNode.connect(this.vocalGain);
-      this.vocalGain.connect(this.masterBus);
+    if (this.vocalEl && !this.vocalSourceNode && this.masterBus) {
+      const vocalSource = ctx.createMediaElementSource(this.vocalEl);
+      const vocalGain = ctx.createGain();
+      vocalGain.gain.value = this.pendingVocalStemVolume;
+      this.vocalSourceNode = vocalSource;
+      this.vocalGain = vocalGain;
+      vocalSource.connect(vocalGain);
+      vocalGain.connect(this.masterBus);
     }
 
     return this.masterBus;
