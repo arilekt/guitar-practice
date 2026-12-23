@@ -790,11 +790,25 @@ export function TapToSyncEditor({
       const result = await autoAlignChordsFromBlob(backingBlob, eventsRef.current, bpm, lines);
       applyEventsUpdate(result.events);
       onSectionStrumsDetected?.(result.detectedSectionStrums, result.detectedStrumPatternId);
+      let midiSyncNote = "";
+      if (midiMiniNotes.length > 0 && result.events.length > 0) {
+        const firstMidiMs = midiMiniNotes[0]?.timeMs ?? 0;
+        const nextMidiOffset = Math.max(0, Math.round(result.events[0].timestampMs - firstMidiMs));
+        setMidiOffsetMs(nextMidiOffset);
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem(
+            `guitar-studio-score-offset-${songId}`,
+            String(nextMidiOffset)
+          );
+        }
+        midiPlayerRef.current?.syncClock(currentMs - nextMidiOffset);
+        midiSyncNote = ` · ซิงก์ MIDI/TAB +${(nextMidiOffset / 1000).toFixed(2)}s`;
+      }
       const secCount = Object.keys(result.detectedSectionStrums).length;
       setLastShiftMsg(
         `Auto-Sync เสร็จแล้ว (ความเข้ากัน ~${result.confidencePct}%${
-          secCount > 0 ? ` · จับจังหวะดีดแยก ${secCount} ท่อนแล้ว` : ""
-        }) — กดบันทึกเพื่อเก็บ หรือกด Undo ได้`
+          secCount > 0 ? ` · จับจังหวะดีดแยก ${secCount} ท่อน` : ""
+        }${midiSyncNote}) — กดบันทึกเพื่อเก็บ หรือปรับจูนเพิ่มได้`
       );
     } catch (err) {
       setLastShiftMsg(
@@ -1376,13 +1390,29 @@ export function TapToSyncEditor({
                     sections: sectionDescriptors,
                   });
                   const pinCount = Object.keys(res.anchors).length;
+                  // Also align MIDI/TAB start offset to the first AI-pinned section (Intro)
+                  const firstPinMs = Object.values(res.anchors).sort((a, b) => a - b)[0];
+                  let midiPinNote = "";
+                  if (midiMiniNotes.length > 0 && firstPinMs !== undefined) {
+                    const firstMidiMs = midiMiniNotes[0]?.timeMs ?? 0;
+                    const nextMidiOffset = Math.max(0, Math.round(firstPinMs - firstMidiMs));
+                    setMidiOffsetMs(nextMidiOffset);
+                    if (typeof window !== "undefined") {
+                      window.localStorage.setItem(
+                        `guitar-studio-score-offset-${songId}`,
+                        String(nextMidiOffset)
+                      );
+                    }
+                    midiPlayerRef.current?.syncClock(currentMs - nextMidiOffset);
+                    midiPinNote = ` · MIDI/TAB +${(nextMidiOffset / 1000).toFixed(2)}s`;
+                  }
                   const metaParts = [
                     res.detectedKey ? `Key ${res.detectedKey}` : "",
                     res.detectedBpm ? `~${res.detectedBpm} BPM` : "",
                   ].filter(Boolean);
                   const summary = `AI ปักหมุดครบ ${pinCount}/${sectionDescriptors.length} ท่อน${
                     metaParts.length ? ` (${metaParts.join(" · ")})` : ""
-                  } — เฉลี่ยคอร์ด+เนื้อเพลงแล้ว`;
+                  }${midiPinNote} — เฉลี่ยคอร์ด+เนื้อเพลงแล้ว`;
                   return { anchors: res.anchors, summary };
                 } catch (err) {
                   const msg =
