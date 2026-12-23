@@ -148,6 +148,7 @@ export function TapToSyncEditor({
   const [trimmingWave, setTrimmingWave] = useState(false);
   const [cutMarkAMs, setCutMarkAMs] = useState<number | null>(null);
   const [lyricClickMode, setLyricClickMode] = useState<"mark" | "seek">("mark");
+  const [showBottomLyricList, setShowBottomLyricList] = useState(false);
   const prevWaveBackupRef = useRef<{ blob: Blob; waveform: WaveformData | null } | null>(null);
 
   const lastStrummedEventIdRef = useRef<string | null>(null);
@@ -398,17 +399,24 @@ export function TapToSyncEditor({
   }, [cursorIndex, getLiveMs, pushHistory, applyEventsUpdate]);
 
   const handleShiftTime = useCallback(
-    (deltaMs: number) => {
+    (deltaMs: number, overrideMode?: DragAffectMode) => {
       const current = eventsRef.current;
       if (current.length === 0) return;
 
       pushHistory(current);
+      const effectiveScope: ShiftScope = overrideMode
+        ? overrideMode === "all"
+          ? "all"
+          : overrideMode === "ripple"
+          ? "from-cursor"
+          : "single"
+        : shiftScope;
 
       const updated = current.map((ev, idx) => {
         const shouldShift =
-          shiftScope === "all" ||
-          (shiftScope === "from-cursor" && idx >= cursorIndex) ||
-          (shiftScope === "single" && idx === cursorIndex);
+          effectiveScope === "all" ||
+          (effectiveScope === "from-cursor" && idx >= cursorIndex) ||
+          (effectiveScope === "single" && idx === cursorIndex);
         if (!shouldShift) return ev;
         return {
           ...ev,
@@ -422,9 +430,9 @@ export function TapToSyncEditor({
         const totalSign = nextTotal >= 0 ? "+" : "";
         const stepSign = deltaMs >= 0 ? "+" : "";
         const scopeLabel =
-          shiftScope === "all"
+          effectiveScope === "all"
             ? "ทั้งเพลง"
-            : shiftScope === "from-cursor"
+            : effectiveScope === "from-cursor"
             ? `ตั้งแต่ #${cursorIndex + 1} (${current[cursorIndex]?.chord ?? ""}) ลงไป`
             : `เฉพาะ #${cursorIndex + 1} (${current[cursorIndex]?.chord ?? ""})`;
         setLastShiftMsg(
@@ -1230,6 +1238,8 @@ export function TapToSyncEditor({
           applyEventsUpdate(updated);
           setLastShiftMsg(msg);
         }}
+        onShiftTime={(deltaMs, mode) => handleShiftTime(deltaMs, mode)}
+        onSnapCursorToNow={(mode) => handleSnapEventToNow(cursorIndex, mode)}
         onDeleteWaveRange={
           backingBlob && onBackingBlobReplaced
             ? (startMs, endMs) => void handleDeleteWaveRange(startMs, endMs)
@@ -1535,83 +1545,23 @@ export function TapToSyncEditor({
         )}
       </div>
 
-      {/* Time Shift +- Panel + Snap-to-Now */}
-      <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-semibold text-stone-200">
-            <Clock className="h-3.5 w-3.5 text-amber-400" />
-            <span>ขยับเวลาคอร์ด (- เร็วขึ้น / + ช้าลง)</span>
-            {cumulativeShiftMs !== 0 && (
-              <span className="rounded-md bg-amber-500/15 border border-amber-500/35 px-2 py-0.5 font-mono text-[11px] text-amber-300 tabular-nums">
-                สะสม {cumulativeShiftMs >= 0 ? "+" : ""}
-                {(cumulativeShiftMs / 1000).toFixed(1)}s
-              </span>
-            )}
-          </div>
+      {/* Collapsible Full Lyric List (secondary — all primary sync controls live in Tracks 1–2–3 above) */}
+      <div className="rounded-xl border border-white/[0.06] bg-[#0c0e13]">
+        <button
+          type="button"
+          onClick={() => setShowBottomLyricList((v) => !v)}
+          className="cursor-pointer w-full flex items-center justify-between gap-2 px-3.5 py-2 text-xs text-zinc-400 hover:text-stone-200 transition-colors"
+        >
+          <span>
+            {showBottomLyricList ? "ซ่อน" : "แสดง"}รายการเนื้อเพลง + เวลาทั้งหมด ({chordEvents.length} คอร์ด)
+          </span>
+          <span className="font-mono text-[10px] text-zinc-500">
+            {showBottomLyricList ? "▲ ย่อเก็บ" : "▼ กางดู"}
+          </span>
+        </button>
 
-          <div className="flex items-center rounded-lg border border-white/10 bg-[#14171d] p-0.5 text-[11px]">
-            {(
-              [
-                { id: "all", label: "ทั้งเพลง" },
-                { id: "from-cursor", label: "ตั้งแต่จุดที่เลือกลงไป" },
-                { id: "single", label: "เฉพาะคอร์ดนี้" },
-              ] as Array<{ id: ShiftScope; label: string }>
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setShiftScope(opt.id)}
-                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors ${
-                  shiftScope === opt.id
-                    ? "bg-amber-500 text-zinc-950 font-semibold"
-                    : "text-zinc-400 hover:text-stone-200"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {[
-            { label: "-2.0s", ms: -2000 },
-            { label: "-0.5s", ms: -500 },
-            { label: "-0.1s", ms: -100 },
-            { label: "+0.1s", ms: 100 },
-            { label: "+0.5s", ms: 500 },
-            { label: "+2.0s", ms: 2000 },
-          ].map((btn) => (
-            <button
-              key={btn.label}
-              type="button"
-              onClick={() => handleShiftTime(btn.ms)}
-              className={`cursor-pointer rounded-lg border px-2.5 py-1.5 font-mono text-xs font-medium transition-colors tabular-nums active:scale-95 ${
-                btn.ms < 0
-                  ? "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
-                  : "border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
-              }`}
-            >
-              {btn.label}
-            </button>
-          ))}
-
-          {selectedEvent && (
-            <button
-              type="button"
-              onClick={() => handleSnapCursorToNow(true)}
-              className="cursor-pointer ml-auto inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
-              title="ดึงคอร์ดที่เลือกมาตรงกับเวลาเพลงตอนนี้และเลื่อนท่อนหลังทั้งหมดตาม"
-            >
-              <Crosshair className="h-3.5 w-3.5" />
-              ดึง #{cursorIndex + 1} ({selectedEvent.chord}) มาตรง {formatMs(currentMs)} + เลื่อนท่อนหลังตาม
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Interactive Lyric Sheet with 1-Click Mark to Playhead */}
-      <div className="space-y-2">
+        {showBottomLyricList && (
+        <div className="space-y-2 border-t border-white/[0.06] p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-[#0c1110] px-3.5 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-emerald-300">
@@ -1779,6 +1729,8 @@ export function TapToSyncEditor({
             );
           })}
         </div>
+        </div>
+        )}
       </div>
 
       {/* Real-time AudioWorklet Phase Cancellation preview */}

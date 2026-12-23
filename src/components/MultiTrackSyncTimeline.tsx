@@ -23,6 +23,8 @@ interface MultiTrackSyncTimelineProps {
   onSelectEvent: (index: number) => void;
   onBeginDragHistory: () => void;
   onShiftAllLive: (updated: ChordEvent[], msg: string) => void;
+  onShiftTime?: (deltaMs: number, mode: DragAffectMode) => void;
+  onSnapCursorToNow?: (mode: DragAffectMode) => void;
   onDeleteWaveRange?: (startMs: number, endMs: number) => void;
   onAiDetectSectionPins?: (
     sections: SectionAnchorDescriptor[]
@@ -95,6 +97,8 @@ export function MultiTrackSyncTimeline({
   onSelectEvent,
   onBeginDragHistory,
   onShiftAllLive,
+  onShiftTime,
+  onSnapCursorToNow,
   onDeleteWaveRange,
   onAiDetectSectionPins,
   aiPinning = false,
@@ -775,7 +779,7 @@ export function MultiTrackSyncTimeline({
 
   return (
     <div className="rounded-xl border border-white/[0.09] bg-[#0b0d12] overflow-hidden select-none">
-      {/* Summary Header + Drag Mode Switcher + 1-click Fit-to-MP3 */}
+      {/* Summary Header + 1-click Fit-to-MP3 */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#101319] px-3 py-2 text-[11px]">
         <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
           <span className="text-amber-400">
@@ -809,18 +813,23 @@ export function MultiTrackSyncTimeline({
             </>
           )}
         </div>
+        <span className="font-mono text-[11px] text-amber-300 tabular-nums">
+          เส้นเหลือง: {formatTenths(currentMs)}
+        </span>
+      </div>
 
-        {/* Drag mode selector */}
+      {/* Inline Track 2–3 Control Strip: Mode (7) + Quick Time Shift (5) + Snap to Playhead */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#121620] px-3 py-2 text-[11px]">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 text-zinc-400">
+          <span className="inline-flex items-center gap-1 font-medium text-sky-300">
             <Magnet
-              className={`h-3 w-3 ${
+              className={`h-3.5 w-3.5 ${
                 snappedToPlayhead ? "text-emerald-400" : "text-amber-400"
               }`}
             />
-            เวลาลาก:
+            ขยับ Track 2–3:
           </span>
-          <div className="flex items-center rounded-md border border-white/10 bg-[#14171d] p-0.5 text-[10px]">
+          <div className="flex items-center rounded-md border border-white/10 bg-[#0b0d12] p-0.5 text-[10px]">
             {(
               [
                 { id: "ripple", label: "ดันท่อนหลังตาม" },
@@ -843,6 +852,42 @@ export function MultiTrackSyncTimeline({
             ))}
           </div>
         </div>
+
+        {onShiftTime && (
+          <div className="flex flex-wrap items-center gap-1 font-mono">
+            {[
+              { label: "-2.0s", ms: -2000 },
+              { label: "-0.5s", ms: -500 },
+              { label: "-0.1s", ms: -100 },
+              { label: "+0.1s", ms: 100 },
+              { label: "+0.5s", ms: 500 },
+              { label: "+2.0s", ms: 2000 },
+            ].map((btn) => (
+              <button
+                key={btn.label}
+                type="button"
+                onClick={() => onShiftTime(btn.ms, dragAffectMode)}
+                className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] font-medium tabular-nums transition-colors active:scale-95 ${
+                  btn.ms < 0
+                    ? "border-sky-500/35 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                    : "border-amber-500/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                }`}
+              >
+                {btn.label}
+              </button>
+            ))}
+            {onSnapCursorToNow && chordEvents[cursorIndex] && (
+              <button
+                type="button"
+                onClick={() => onSnapCursorToNow(dragAffectMode)}
+                className="cursor-pointer ml-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 font-sans text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
+                title="ดึงคอร์ดที่เลือกมาตรงเส้นเหลืองตามโหมดที่เลือก (ดันท่อนหลัง/เฉพาะชิ้น/ทั้งเพลง)"
+              >
+                ดึง #{cursorIndex + 1} ({chordEvents[cursorIndex].chord}) → {formatTenths(currentMs)}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Section Anchor Pin Sync Bar + Per-Section Scaler */}
@@ -1029,6 +1074,15 @@ export function MultiTrackSyncTimeline({
             ))}
           </div>
 
+          {/* Vertical Timeframe Gridlines spanning Tracks 1, 2, 3 */}
+          {rulerTicks.map((t) => (
+            <div
+              key={`grid-${t}`}
+              style={{ left: `${(t / totalAxisMs) * 100}%` }}
+              className="pointer-events-none absolute top-7 bottom-0 z-10 border-l border-white/[0.06]"
+            />
+          ))}
+
           {/* TRACK 1: MP3 Waveform (Master Axis — Expanded Large for Precision) */}
           <div
             onPointerDown={onDeleteWaveRange ? handleWavePointerDown : undefined}
@@ -1129,8 +1183,8 @@ export function MultiTrackSyncTimeline({
                       )})`}
                     >
                       <span>{ev.chord}</span>
-                      {zoom >= 4 && (
-                        <span className="text-[9px] opacity-75 tabular-nums">
+                      {zoom >= 2 && (
+                        <span className="text-[9px] opacity-80 tabular-nums">
                           {formatTenths(ev.timestampMs)}
                         </span>
                       )}
@@ -1179,7 +1233,10 @@ export function MultiTrackSyncTimeline({
                   }`}
                   title={`ลากซ้าย-ขวาเพื่อขยับท่อนนี้ (${formatTenths(b.startMs)}) — ${b.text}`}
                 >
-                  {b.text}
+                  <span className="mr-1.5 font-mono text-[10px] text-amber-300/90 tabular-nums">
+                    {formatTenths(b.startMs)}
+                  </span>
+                  <span>{b.text}</span>
                 </button>
               );
             })}
