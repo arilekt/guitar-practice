@@ -17,6 +17,7 @@ import {
   Sliders,
   Radio,
   Sparkles,
+  Loader2,
 } from "lucide-react";
 import type { ChordEvent, ParsedLine, Song, StrumPatternId, TrackMode } from "@/types/studio";
 import { parseChordSheet } from "@/lib/chord-parser";
@@ -98,6 +99,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [drawer, setDrawer] = useState<"none" | "chords" | "tuner" | "rec" | "synth">("none");
 
   const [isPlaying, setIsPlaying] = useState(false);
+  const [startingAudio, setStartingAudio] = useState(false);
+  const [mediaLoaded, setMediaLoaded] = useState(false);
   const [durationMs, setDurationMs] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1.0);
 
@@ -111,6 +114,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [activeTabIdx, setActiveTabIdx] = useState(-1);
   // Audio source mode: "backing" = MP3 only, "guide" = Synth only (MP3 muted), "mix" = MP3 + Synth together
   const [audioMixMode, setAudioMixMode] = useState<"backing" | "guide" | "mix">("backing");
+  const audioMixModeRef = useRef(audioMixMode);
+  audioMixModeRef.current = audioMixMode;
   const synthEnabled = audioMixMode !== "backing";
   const [backingVolume, setBackingVolume] = useState(0.9);
   const [guitarTone, setGuitarTone] = useState<GuitarTone>("acoustic");
@@ -387,7 +392,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       if (tabTrackRef.current) {
         tabTrackRef.current.style.transform = `translate3d(${(-Math.max(0, scoreMs) * TAB_PX_PER_MS).toFixed(1)}px, 0, 0)`;
       }
-      if (triggerAudio && hasBandScoreRef.current) {
+      if (triggerAudio && hasBandScoreRef.current && audioMixModeRef.current === "mix") {
+        // Only slave BandScorePlayer to MP3 clock in Mix mode; in Guide-only mode SF2 IS the Master Clock!
         bandPlayerRef.current?.syncClock(scoreMs);
       }
 
@@ -794,6 +800,10 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
           // ignore invalid xml
         }
       }
+
+      if (!cancelled) {
+        setMediaLoaded(true);
+      }
     });
 
     return () => {
@@ -849,6 +859,53 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
   useEffect(() => () => stopVirtualClock(), [stopVirtualClock]);
 
+  const loopBoundsRef = useRef({ start: loopStartMs, end: loopEndMs, duration: durationMs, rate: playbackRate });
+  loopBoundsRef.current = { start: loopStartMs, end: loopEndMs, duration: durationMs, rate: playbackRate };
+
+  // Starts the 60fps visual clock driven by either SF2 AudioWorklet (Guide Master Clock) or virtual wall clock
+  const startMasterRafLoop = useCallback(
+    (useBandMaster: boolean) => {
+      stopVirtualClock();
+      virtualStartRef.current = performance.now();
+      virtualBaseMsRef.current = currentMsRef.current;
+
+      const tick = () => {
+        const { start: lStart, end: lEnd, duration: dur, rate } = loopBoundsRef.current;
+        let nextMs: number;
+        const bpMaster = useBandMaster ? bandPlayerRef.current?.getMasterTimeMs() ?? null : null;
+
+        if (bpMaster !== null) {
+          nextMs = Math.max(0, bpMaster + scoreOffsetMsRef.current);
+          virtualBaseMsRef.current = nextMs;
+          virtualStartRef.current = performance.now();
+        } else {
+          const elapsed = (performance.now() - virtualStartRef.current) * rate;
+          nextMs = virtualBaseMsRef.current + elapsed;
+        }
+
+        if (lStart !== null && lEnd !== null && lEnd > lStart + 200 && nextMs >= lEnd) {
+          virtualBaseMsRef.current = lStart;
+          virtualStartRef.current = performance.now();
+          nextMs = lStart;
+          if (useBandMaster) {
+            bandPlayerRef.current?.syncClock(lStart - scoreOffsetMsRef.current, true);
+          }
+        } else if (dur > 0 && nextMs >= dur) {
+          tickRef.current(dur, false);
+          bandPlayerRef.current?.pause();
+          stopVirtualClock();
+          setIsPlaying(false);
+          return;
+        }
+
+        tickRef.current(nextMs, true);
+        virtualRafRef.current = requestAnimationFrame(tick);
+      };
+      virtualRafRef.current = requestAnimationFrame(tick);
+    },
+    [stopVirtualClock]
+  );
+
   // Sync BandScorePlayer volume without restarting playback
   useEffect(() => {
     if (!hasBandScore) return;
@@ -861,7 +918,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     bandPlayerRef.current?.setPlaybackRate(playbackRate);
   }, [hasBandScore, playbackRate]);
 
-  // Sync per-track Solo/Mute & Mix mode instantaneously via GainNode (no play/pause restart!)
+  // Sync per-track Solo/Mute & Mix mode instantaneously via channel mute (no play/pause restart!)
   useEffect(() => {
     const bp = bandPlayerRef.current;
     if (!bp || !hasBandScore || bandTracks.length === 0) return;
@@ -889,16 +946,46 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     }
   }, [hasBandScore, audioMixMode, bandTracks, mutedTracks, soloTrackId]);
 
-  // Start / stop BandScorePlayer ONLY when play state or guide mode actually changes
+  // Seamless handoff when user switches Backing <-> Guide <-> Mix while already playing
+  const prevMixModeRef = useRef(audioMixMode);
   useEffect(() => {
+    const prev = prevMixModeRef.current;
+    prevMixModeRef.current = audioMixMode;
+    if (prev === audioMixMode || !isPlaying) return;
+
+    const posMs = currentMsRef.current;
     const bp = bandPlayerRef.current;
-    if (!bp || !hasBandScore) return;
-    if (isPlaying && synthEnabled) {
-      void bp.play(currentMsRef.current - scoreOffsetMsRef.current, playbackRate);
-    } else {
-      bp.pause();
+
+    if (audioMixMode === "guide" && hasBandScore && bp) {
+      // Hand off Master Clock from MP3 -> SF2 AudioWorklet
+      engineRef.current?.pause();
+      void bp.play(posMs - scoreOffsetMsRef.current, playbackRate).then(() => {
+        startMasterRafLoop(true);
+      });
+    } else if (audioMixMode === "backing") {
+      // Hand off Master Clock -> MP3 (mute/stop BandScorePlayer)
+      stopVirtualClock();
+      bp?.pause();
+      if (hasLocalBacking && engineRef.current) {
+        engineRef.current.seekMs(posMs);
+        void engineRef.current.play();
+      } else {
+        startMasterRafLoop(false);
+      }
+    } else if (audioMixMode === "mix") {
+      // Hand off Master Clock -> MP3 with BandScorePlayer slaved at posMs
+      stopVirtualClock();
+      if (hasLocalBacking && engineRef.current) {
+        engineRef.current.seekMs(posMs);
+        void engineRef.current.play();
+      } else {
+        startMasterRafLoop(Boolean(hasBandScore && bp));
+      }
+      if (hasBandScore && bp) {
+        void bp.play(posMs - scoreOffsetMsRef.current, playbackRate);
+      }
     }
-  }, [isPlaying, synthEnabled, hasBandScore]);
+  }, [audioMixMode, isPlaying, hasBandScore, hasLocalBacking, playbackRate, startMasterRafLoop, stopVirtualClock]);
 
   const handleSeekMs = useCallback(
     (ms: number) => {
@@ -916,39 +1003,41 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   );
 
   const startPlayback = useCallback(async () => {
-    await unlockAudioContext();
-    lastGlobalStepRef.current = -1;
-    if (hasLocalBacking && engineRef.current) {
-      await engineRef.current.play();
-      setIsPlaying(true);
-      return;
-    }
+    if (startingAudio) return;
+    setStartingAudio(true);
+    try {
+      await unlockAudioContext();
+      lastGlobalStepRef.current = -1;
+      const posMs = currentMsRef.current;
+      const bp = bandPlayerRef.current;
+      const useGuideMaster = audioMixModeRef.current === "guide" && hasBandScoreRef.current && Boolean(bp);
 
-    virtualStartRef.current = performance.now();
-    virtualBaseMsRef.current = currentMsRef.current;
-    setIsPlaying(true);
-    const tick = () => {
-      const elapsed = (performance.now() - virtualStartRef.current) * playbackRate;
-      let nextMs = virtualBaseMsRef.current + elapsed;
-      if (
-        loopStartMs !== null &&
-        loopEndMs !== null &&
-        loopEndMs > loopStartMs + 200 &&
-        nextMs >= loopEndMs
-      ) {
-        virtualBaseMsRef.current = loopStartMs;
-        virtualStartRef.current = performance.now();
-        nextMs = loopStartMs;
-      } else if (durationMs > 0 && nextMs >= durationMs) {
-        tickRef.current(durationMs, false);
-        setIsPlaying(false);
+      if (useGuideMaster && bp) {
+        // Single Master Clock: SF2 AudioWorklet drives playback & visual timeline directly!
+        engineRef.current?.pause();
+        await bp.play(posMs - scoreOffsetMsRef.current, playbackRate);
+        setIsPlaying(true);
+        startMasterRafLoop(true);
         return;
       }
-      tickRef.current(nextMs, true);
-      virtualRafRef.current = requestAnimationFrame(tick);
-    };
-    virtualRafRef.current = requestAnimationFrame(tick);
-  }, [hasLocalBacking, playbackRate, loopStartMs, loopEndMs, durationMs]);
+
+      if (hasLocalBacking && engineRef.current) {
+        engineRef.current.seekMs(posMs);
+        await engineRef.current.play();
+        if (audioMixModeRef.current === "mix" && hasBandScoreRef.current && bp) {
+          void bp.play(posMs - scoreOffsetMsRef.current, playbackRate);
+        }
+        setIsPlaying(true);
+        return;
+      }
+
+      // Chord-only fallback (no MP3 and no MIDI/MusicXML)
+      setIsPlaying(true);
+      startMasterRafLoop(false);
+    } finally {
+      setStartingAudio(false);
+    }
+  }, [startingAudio, hasLocalBacking, playbackRate, startMasterRafLoop]);
 
   const clearCountIn = useCallback(() => {
     if (countInTimerRef.current !== null) {
@@ -962,13 +1051,12 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
   const pausePlayback = useCallback(() => {
     clearCountIn();
-    if (hasLocalBacking && engineRef.current) {
-      engineRef.current.pause();
-    }
+    engineRef.current?.pause();
+    bandPlayerRef.current?.pause();
     stopVirtualClock();
     virtualBaseMsRef.current = currentMsRef.current;
     setIsPlaying(false);
-  }, [hasLocalBacking, stopVirtualClock, clearCountIn]);
+  }, [stopVirtualClock, clearCountIn]);
 
   const togglePlay = () => {
     if (isPlaying || countInBeat !== null) {
@@ -2216,11 +2304,17 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
+                disabled={startingAudio}
                 onClick={togglePlay}
-                className="cursor-pointer inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs sm:text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+                className="cursor-pointer inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs sm:text-sm font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-75 transition-colors"
                 title="เล่น / หยุด (Spacebar)"
               >
-                {countInBeat !== null ? (
+                {startingAudio ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    เตรียมเสียง...
+                  </>
+                ) : countInBeat !== null ? (
                   <span className="font-mono text-sm font-extrabold tabular-nums">
                     นับ {countInBeat}
                   </span>
@@ -2271,6 +2365,39 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                   ? "Loop A–B"
                   : "A–B"}
               </button>
+              <span
+                className={`hidden md:inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[10px] ${
+                  !mediaLoaded
+                    ? "border-white/10 bg-[#14171d] text-zinc-400"
+                    : audioMixMode === "guide" && bandEngineStatus.mode === "smplr"
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                    : "border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300"
+                }`}
+                title="แหล่งเสียงและนาฬิกาหลักที่กำลังใช้งาน"
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    !mediaLoaded
+                      ? "bg-zinc-500 animate-pulse"
+                      : audioMixMode === "guide" && bandEngineStatus.mode === "smplr"
+                      ? "bg-amber-400"
+                      : "bg-emerald-400"
+                  }`}
+                />
+                {!mediaLoaded
+                  ? "กำลังโหลดสื่อ..."
+                  : audioMixMode === "backing"
+                  ? "เสียง: MP3"
+                  : audioMixMode === "mix"
+                  ? `เสียง: MP3 + ${bandSourceLabel || "ไกด์"}`
+                  : hasBandScore
+                  ? bandEngineStatus.mode === "sf2"
+                    ? "เสียง: SF2 AudioWorklet"
+                    : bandEngineStatus.mode === "smplr"
+                    ? "เสียง: Fallback smplr"
+                    : `เสียง: ${bandSourceLabel || "MIDI"} พร้อม`
+                  : "เสียง: กีตาร์ไกด์"}
+              </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs">

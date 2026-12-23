@@ -219,6 +219,22 @@ export class BandScorePlayer {
     return this.engineStatus;
   }
 
+  /**
+   * Returns the authoritative high-resolution playback time (ms) from the active audio engine
+   * when BandScorePlayer is acting as the Single Master Clock (e.g. Guide-only mode).
+   * Returns null while in pre-offset silence or paused.
+   */
+  getMasterTimeMs(): number | null {
+    if (!this.isPlaying) return null;
+    if (this.sf2Ready && this.sf2Seq) {
+      if (this.sf2StartDelayTimer !== null) return null;
+      const hiRes = this.sf2Seq.currentHighResolutionTime;
+      return Number.isFinite(hiRes) ? hiRes * 1000 : this.sf2Seq.currentTime * 1000;
+    }
+    if (!this.ctx) return null;
+    return this.getCurrentSongMs();
+  }
+
   private setEngineStatus(mode: "idle" | "sf2" | "smplr", detail: string) {
     this.engineStatus = { mode, detail };
     this.onStatusChange?.(this.engineStatus);
@@ -326,13 +342,14 @@ export class BandScorePlayer {
   async preload(): Promise<void> {
     if (this.rawMidiBinary) {
       // Pre-fetch TimGM6mb.sf2 (5.5MB) into RAM/Cache API without touching suspended AudioContext!
-      void loadTimGmSoundFont()
-        .then(() => {
-          if (this.engineStatus.mode === "idle") {
-            this.setEngineStatus("idle", "SF2 พร้อมเล่น (5.5MB)");
-          }
-        })
-        .catch(() => undefined);
+      try {
+        await loadTimGmSoundFont();
+        if (this.engineStatus.mode === "idle") {
+          this.setEngineStatus("idle", "SF2 พร้อมเล่น (5.5MB)");
+        }
+      } catch {
+        // will retry on play
+      }
       return;
     }
     if (this.notes.length === 0) return;
