@@ -26,6 +26,13 @@ interface MultiTrackSyncTimelineProps {
   onShiftTime?: (deltaMs: number, mode: DragAffectMode) => void;
   onSnapCursorToNow?: (mode: DragAffectMode) => void;
   onDeleteWaveRange?: (startMs: number, endMs: number) => void;
+  /** Optional independent lyric offset (ms) relative to Track 2 chords */
+  lyricOffsetMs?: number;
+  onLyricOffsetChange?: (nextMs: number) => void;
+  /** Optional pre-rendered MIDI / MusicXML notes for the Mini-Track visual strip */
+  midiNotes?: Array<{ timeMs: number; durationMs: number; role: string }>;
+  audioSource?: "mp3" | "midi";
+  onAudioSourceChange?: (src: "mp3" | "midi") => void;
   onAiDetectSectionPins?: (
     sections: SectionAnchorDescriptor[]
   ) => Promise<{ anchors: Record<string, number>; summary: string } | null>;
@@ -100,15 +107,22 @@ export function MultiTrackSyncTimeline({
   onShiftTime,
   onSnapCursorToNow,
   onDeleteWaveRange,
+  lyricOffsetMs = 0,
+  onLyricOffsetChange,
+  midiNotes = [],
+  audioSource = "mp3",
+  onAudioSourceChange,
   onAiDetectSectionPins,
   aiPinning = false,
 }: MultiTrackSyncTimelineProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const midiCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const trackAreaRef = useRef<HTMLDivElement | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const [snappedToPlayhead, setSnappedToPlayhead] = useState(false);
+  const [lyricAdjustMode, setLyricAdjustMode] = useState<"linked" | "independent">("linked");
   const dragRef = useRef<ActiveDrag>({ kind: "none" });
   const [pinnedSections, setPinnedSections] = useState<Record<string, number>>({});
   const [waveSelection, setWaveSelection] = useState<{
@@ -585,6 +599,45 @@ export function MultiTrackSyncTimeline({
     }
   }, [peaks, durationMs, totalAxisMs, zoom]);
 
+  // Draw Pre-rendered MIDI / MusicXML Mini-Track on the exact same `totalAxisMs` time axis
+  useEffect(() => {
+    const canvas = midiCanvasRef.current;
+    if (!canvas || midiNotes.length === 0 || totalAxisMs <= 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(36, Math.floor(rect.height));
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    for (let i = 0; i < midiNotes.length; i++) {
+      const n = midiNotes[i];
+      if (n.role === "vocals" || n.role === "other") continue;
+      const x = (n.timeMs / totalAxisMs) * w;
+      const nw = Math.max(1.5, Math.min(28, (n.durationMs / totalAxisMs) * w));
+      if (n.role === "rhythm") {
+        ctx.fillStyle = "rgba(167, 139, 250, 0.85)";
+        ctx.fillRect(x, 8, nw, 8);
+      } else if (n.role === "lead") {
+        ctx.fillStyle = "rgba(56, 189, 248, 0.9)";
+        ctx.fillRect(x, 18, nw, 6);
+      } else if (n.role === "bass") {
+        ctx.fillStyle = "rgba(52, 211, 153, 0.65)";
+        ctx.fillRect(x, 26, nw, 5);
+      } else if (n.role === "drums") {
+        ctx.fillStyle = "rgba(251, 191, 36, 0.55)";
+        ctx.fillRect(x, 33, 1.5, 5);
+      }
+    }
+  }, [midiNotes, totalAxisMs, zoom]);
+
   // Global pointer move/up for dragging individual chords, lyric blocks, or stretch handle
   useEffect(() => {
     if (!isDragging) return;
@@ -818,78 +871,6 @@ export function MultiTrackSyncTimeline({
         </span>
       </div>
 
-      {/* Inline Track 2–3 Control Strip: Mode (7) + Quick Time Shift (5) + Snap to Playhead */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#121620] px-3 py-2 text-[11px]">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 font-medium text-sky-300">
-            <Magnet
-              className={`h-3.5 w-3.5 ${
-                snappedToPlayhead ? "text-emerald-400" : "text-amber-400"
-              }`}
-            />
-            ขยับ Track 2–3:
-          </span>
-          <div className="flex items-center rounded-md border border-white/10 bg-[#0b0d12] p-0.5 text-[10px]">
-            {(
-              [
-                { id: "ripple", label: "ดันท่อนหลังตาม" },
-                { id: "single", label: "เฉพาะชิ้นที่จับ" },
-                { id: "all", label: "ทั้งเพลง" },
-              ] as Array<{ id: DragAffectMode; label: string }>
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onDragAffectModeChange(opt.id)}
-                className={`cursor-pointer rounded px-2 py-0.5 font-medium transition-colors ${
-                  dragAffectMode === opt.id
-                    ? "bg-amber-500 text-zinc-950 font-semibold"
-                    : "text-zinc-400 hover:text-stone-200"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {onShiftTime && (
-          <div className="flex flex-wrap items-center gap-1 font-mono">
-            {[
-              { label: "-2.0s", ms: -2000 },
-              { label: "-0.5s", ms: -500 },
-              { label: "-0.1s", ms: -100 },
-              { label: "+0.1s", ms: 100 },
-              { label: "+0.5s", ms: 500 },
-              { label: "+2.0s", ms: 2000 },
-            ].map((btn) => (
-              <button
-                key={btn.label}
-                type="button"
-                onClick={() => onShiftTime(btn.ms, dragAffectMode)}
-                className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] font-medium tabular-nums transition-colors active:scale-95 ${
-                  btn.ms < 0
-                    ? "border-sky-500/35 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
-                    : "border-amber-500/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
-                }`}
-              >
-                {btn.label}
-              </button>
-            ))}
-            {onSnapCursorToNow && chordEvents[cursorIndex] && (
-              <button
-                type="button"
-                onClick={() => onSnapCursorToNow(dragAffectMode)}
-                className="cursor-pointer ml-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 font-sans text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
-                title="ดึงคอร์ดที่เลือกมาตรงเส้นเหลืองตามโหมดที่เลือก (ดันท่อนหลัง/เฉพาะชิ้น/ทั้งเพลง)"
-              >
-                ดึง #{cursorIndex + 1} ({chordEvents[cursorIndex].chord}) → {formatTenths(currentMs)}
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
       {/* Section Anchor Pin Sync Bar + Per-Section Scaler */}
       {sections.length > 0 && activeSection && (
         <div className="border-b border-white/[0.06] bg-[#0e1117] px-3 py-2 space-y-2 text-[11px]">
@@ -1089,9 +1070,40 @@ export function MultiTrackSyncTimeline({
             onClick={onDeleteWaveRange ? undefined : handleRulerOrWaveClick}
             className="relative h-[108px] cursor-crosshair border-b border-white/[0.08] bg-[#0d1016]"
           >
-            <span className="pointer-events-none absolute left-2 top-1.5 z-20 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
-              1 · Wave MP3 (คลิกตั้งเวลา · ลากคลุมแล้วกด Delete เพื่อตัดออก)
-            </span>
+            <div className="sticky left-2 top-1.5 z-20 inline-flex items-center gap-2 rounded bg-black/75 px-2 py-0.5 text-[11px]">
+              <span className="pointer-events-none font-mono font-semibold text-amber-300">
+                1 · Wave MP3 (Base · คลิกตั้งเวลา · ลากคลุม Delete เพื่อตัด)
+              </span>
+              {midiNotes.length > 0 && onAudioSourceChange && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="inline-flex items-center rounded border border-white/15 bg-[#12151d] p-0.5 font-sans text-[10px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onAudioSourceChange("mp3")}
+                    className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                      audioSource === "mp3"
+                        ? "bg-amber-500 text-zinc-950"
+                        : "text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    เสียง MP3
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onAudioSourceChange("midi")}
+                    className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                      audioSource === "midi"
+                        ? "bg-violet-500 text-white"
+                        : "text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    เสียง MIDI
+                  </button>
+                </div>
+              )}
+            </div>
             <canvas ref={waveCanvasRef} className="h-full w-full block" />
             {waveSelection && waveSelection.endMs - waveSelection.startMs >= 150 && (
               <div
@@ -1125,11 +1137,86 @@ export function MultiTrackSyncTimeline({
             )}
           </div>
 
-          {/* TRACK 2: Chords Track (Expanded Large + Timestamp when zoomed) */}
-          <div className="relative h-[82px] border-b border-white/[0.08] bg-[#0b0e14]">
-            <span className="pointer-events-none absolute left-2 top-1.5 z-20 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
-              2 · คอร์ด ({chordEvents.length}) · ลากแต่ละคอร์ดชนเส้นเหลืองได้เลย
-            </span>
+          {/* TRACK 1b: Pre-rendered MIDI / MusicXML Mini-Track (when score is loaded) */}
+          {midiNotes.length > 0 && (
+            <div
+              onClick={handleRulerOrWaveClick}
+              className="relative h-[44px] cursor-pointer border-b border-white/[0.08] bg-[#0c0e18]"
+            >
+              <span className="sticky left-2 top-1 z-20 inline-block rounded bg-black/75 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-300 pointer-events-none">
+                MIDI Mini-Track ({midiNotes.length} โน้ต · ม่วง=Rhythm ฟ้า=Lead เขียว=Bass เหลือง=Drums)
+              </span>
+              <canvas ref={midiCanvasRef} className="absolute inset-0 h-full w-full block" />
+            </div>
+          )}
+
+          {/* TRACK 2: Chords Track (Green Accent Frame + Embedded Sticky Shift Controls) */}
+          <div className="relative h-[120px] border-b-2 border-emerald-500/40 bg-[#09120e]">
+            {/* Sticky Left Embedded Control Strip for Track 2 (Chords) */}
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="sticky left-2 top-1.5 z-20 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-[#0a1612]/95 px-2 py-1 text-[11px] shadow-md max-w-[calc(100vw-48px)]"
+            >
+              <span className="font-mono font-bold text-emerald-300">
+                2 · คอร์ด ({chordEvents.length})
+              </span>
+              <div className="flex items-center rounded border border-white/10 bg-[#0b0d12] p-0.5 text-[10px]">
+                {(
+                  [
+                    { id: "ripple", label: "ดันหลัง" },
+                    { id: "single", label: "เฉพาะชิ้น" },
+                    { id: "all", label: "ทั้งเพลง" },
+                  ] as Array<{ id: DragAffectMode; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onDragAffectModeChange(opt.id)}
+                    className={`cursor-pointer rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      dragAffectMode === opt.id
+                        ? "bg-emerald-500 text-zinc-950 font-semibold"
+                        : "text-zinc-400 hover:text-stone-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {onShiftTime && (
+                <div className="flex items-center gap-0.5 font-mono">
+                  {[
+                    { label: "-2s", ms: -2000 },
+                    { label: "-0.5s", ms: -500 },
+                    { label: "-0.1s", ms: -100 },
+                    { label: "+0.1s", ms: 100 },
+                    { label: "+0.5s", ms: 500 },
+                    { label: "+2s", ms: 2000 },
+                  ].map((btn) => (
+                    <button
+                      key={`t2-${btn.label}`}
+                      type="button"
+                      onClick={() => onShiftTime(btn.ms, dragAffectMode)}
+                      className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] font-semibold tabular-nums transition-colors active:scale-95 ${
+                        btn.ms < 0
+                          ? "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                          : "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                      }`}
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                  {onSnapCursorToNow && chordEvents[cursorIndex] && (
+                    <button
+                      type="button"
+                      onClick={() => onSnapCursorToNow(dragAffectMode)}
+                      className="cursor-pointer ml-1 rounded border border-emerald-400/60 bg-emerald-500/25 px-2 py-0.5 font-sans text-[10px] font-semibold text-emerald-100 hover:bg-emerald-500/35"
+                    >
+                      ดึง #{cursorIndex + 1} ({chordEvents[cursorIndex].chord}) → เส้นเหลือง
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
 
             {chordEvents.length > 0 && (
               <>
@@ -1139,14 +1226,14 @@ export function MultiTrackSyncTimeline({
                     left: `${chordStartPct}%`,
                     width: `${chordSpanPct}%`,
                   }}
-                  className="pointer-events-none absolute top-8 bottom-2 rounded-md border border-sky-400/25 bg-sky-500/[0.08]"
+                  className="pointer-events-none absolute top-11 bottom-2 rounded-md border border-emerald-400/25 bg-emerald-500/[0.06]"
                 />
                 <div
                   onPointerDown={startStretchDrag}
                   style={{
                     left: `calc(${chordStartPct + chordSpanPct}% - 14px)`,
                   }}
-                  className="absolute top-8 bottom-2 z-20 flex w-3.5 cursor-ew-resize items-center justify-center rounded-r bg-sky-400/55 hover:bg-sky-300 text-zinc-950"
+                  className="absolute top-11 bottom-2 z-20 flex w-3.5 cursor-ew-resize items-center justify-center rounded-r bg-emerald-400/60 hover:bg-emerald-300 text-zinc-950"
                   title="ดึงขอบขวาเพื่อยืด/หดความยาวคอร์ดและเนื้อเพลงให้พอดี MP3"
                 >
                   <MoveHorizontal className="h-3.5 w-3.5" />
@@ -1171,12 +1258,12 @@ export function MultiTrackSyncTimeline({
                         )
                       }
                       style={{ left: `${leftPct}%` }}
-                      className={`cursor-grab active:cursor-grabbing absolute top-8 bottom-2 flex flex-col items-center justify-center rounded-md border px-2 font-mono text-xs leading-tight whitespace-nowrap transition-colors ${
+                      className={`cursor-grab active:cursor-grabbing absolute top-11 bottom-2 flex flex-col items-center justify-center rounded-lg border px-2.5 font-mono text-sm leading-tight whitespace-nowrap transition-colors ${
                         isNow
-                          ? "z-20 border-emerald-400 bg-emerald-500/35 text-white font-bold shadow-[0_0_10px_rgba(16,185,129,0.45)]"
+                          ? "z-20 border-emerald-300 bg-emerald-500/40 text-white font-extrabold shadow-[0_0_12px_rgba(16,185,129,0.55)]"
                           : isCur
-                          ? "z-10 border-amber-400 bg-amber-500/30 text-amber-100 font-bold"
-                          : "border-sky-400/45 bg-[#121a28]/95 text-sky-200 hover:border-sky-300 hover:bg-sky-500/25"
+                          ? "z-10 border-amber-400 bg-amber-500/35 text-amber-100 font-bold"
+                          : "border-emerald-400/45 bg-[#10201a]/95 text-emerald-100 hover:border-emerald-300 hover:bg-emerald-500/25"
                       }`}
                       title={`ลากซ้าย-ขวาเพื่อขยับคอร์ด #${idx + 1} (${ev.chord} @ ${formatTenths(
                         ev.timestampMs
@@ -1184,7 +1271,7 @@ export function MultiTrackSyncTimeline({
                     >
                       <span>{ev.chord}</span>
                       {zoom >= 2 && (
-                        <span className="text-[9px] opacity-80 tabular-nums">
+                        <span className="text-[10px] opacity-80 tabular-nums">
                           {formatTenths(ev.timestampMs)}
                         </span>
                       )}
@@ -1195,17 +1282,97 @@ export function MultiTrackSyncTimeline({
             )}
           </div>
 
-          {/* TRACK 3: Lyrics Track (Expanded Large + Readable Thai Lyrics) */}
-          <div className="relative h-[80px] bg-[#0a0d12]">
-            <span className="pointer-events-none absolute left-2 top-1.5 z-20 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
-              3 · เนื้อเพลง ({lyricBlocks.length} ท่อน) · จับกรอบเนื้อร้องลากชนเส้นเหลืองได้เลย
-            </span>
+          {/* TRACK 3: Lyrics Track (Blue Accent Frame + Embedded Sticky Shift Controls + Independent Lyric Mode) */}
+          <div className="relative h-[116px] border-b border-sky-500/40 bg-[#080f18]">
+            {/* Sticky Left Embedded Control Strip for Track 3 (Lyrics) */}
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="sticky left-2 top-1.5 z-20 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-sky-500/35 bg-[#0a1320]/95 px-2 py-1 text-[11px] shadow-md max-w-[calc(100vw-48px)]"
+            >
+              <span className="font-mono font-bold text-sky-300">
+                3 · เนื้อเพลง ({lyricBlocks.length} ท่อน)
+              </span>
+              {onLyricOffsetChange && (
+                <div className="flex items-center rounded border border-white/10 bg-[#0b0d12] p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setLyricAdjustMode("linked")}
+                    className={`cursor-pointer rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      lyricAdjustMode === "linked"
+                        ? "bg-sky-500 text-zinc-950 font-semibold"
+                        : "text-zinc-400 hover:text-stone-200"
+                    }`}
+                    title="ขยับเนื้อเพลงพร้อมคอร์ดไปด้วยกัน"
+                  >
+                    ขยับคู่คอร์ด
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLyricAdjustMode("independent")}
+                    className={`cursor-pointer rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      lyricAdjustMode === "independent"
+                        ? "bg-amber-500 text-zinc-950 font-semibold"
+                        : "text-zinc-400 hover:text-stone-200"
+                    }`}
+                    title="ปรับเลื่อนเฉพาะ Track เนื้อเพลงแยกจากคอร์ด"
+                  >
+                    แยกเฉพาะเนื้อ
+                  </button>
+                </div>
+              )}
+              {lyricOffsetMs !== 0 && (
+                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300 tabular-nums">
+                  Offset {lyricOffsetMs >= 0 ? "+" : ""}
+                  {(lyricOffsetMs / 1000).toFixed(1)}s
+                </span>
+              )}
+              <div className="flex items-center gap-0.5 font-mono">
+                {[
+                  { label: "-2s", ms: -2000 },
+                  { label: "-0.5s", ms: -500 },
+                  { label: "-0.1s", ms: -100 },
+                  { label: "+0.1s", ms: 100 },
+                  { label: "+0.5s", ms: 500 },
+                  { label: "+2s", ms: 2000 },
+                ].map((btn) => (
+                  <button
+                    key={`t3-${btn.label}`}
+                    type="button"
+                    onClick={() => {
+                      if (lyricAdjustMode === "independent" && onLyricOffsetChange) {
+                        onLyricOffsetChange(lyricOffsetMs + btn.ms);
+                      } else {
+                        onShiftTime?.(btn.ms, dragAffectMode);
+                      }
+                    }}
+                    className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] font-semibold tabular-nums transition-colors active:scale-95 ${
+                      btn.ms < 0
+                        ? "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                        : "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                    }`}
+                  >
+                    {btn.label}
+                  </button>
+                ))}
+                {lyricAdjustMode === "independent" && lyricOffsetMs !== 0 && onLyricOffsetChange && (
+                  <button
+                    type="button"
+                    onClick={() => onLyricOffsetChange(0)}
+                    className="cursor-pointer ml-0.5 rounded border border-white/15 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white"
+                  >
+                    รีเซ็ต 0
+                  </button>
+                )}
+              </div>
+            </div>
 
             {lyricBlocks.map((b) => {
-              const leftPct = (b.startMs / totalAxisMs) * 100;
+              const effectiveStartMs = Math.max(0, b.startMs + lyricOffsetMs);
+              const effectiveEndMs = Math.max(effectiveStartMs + 200, b.endMs + lyricOffsetMs);
+              const leftPct = (effectiveStartMs / totalAxisMs) * 100;
               const blockW = Math.max(
                 0.4,
-                ((b.endMs - b.startMs) / totalAxisMs) * 100
+                ((effectiveEndMs - effectiveStartMs) / totalAxisMs) * 100
               );
               const isActive =
                 playingEventIndex >= 0 && b.eventIndices.includes(playingEventIndex);
@@ -1224,17 +1391,17 @@ export function MultiTrackSyncTimeline({
                     )
                   }
                   style={{ left: `${leftPct}%`, width: `${blockW}%` }}
-                  className={`cursor-grab active:cursor-grabbing absolute top-8 bottom-2 overflow-hidden rounded-md border px-2 text-left text-xs truncate transition-colors ${
+                  className={`cursor-grab active:cursor-grabbing absolute top-11 bottom-2 overflow-hidden rounded-lg border px-2.5 text-left text-sm truncate transition-colors ${
                     isActive
-                      ? "z-20 border-emerald-400 bg-emerald-500/35 text-white font-semibold shadow-[0_0_10px_rgba(16,185,129,0.4)]"
+                      ? "z-20 border-sky-300 bg-sky-500/35 text-white font-semibold shadow-[0_0_12px_rgba(56,189,248,0.4)]"
                       : isCursorBlock
                       ? "z-10 border-amber-400 bg-amber-500/25 text-amber-100 font-medium"
-                      : "border-emerald-500/35 bg-emerald-500/12 text-emerald-200/90 hover:border-emerald-300 hover:bg-emerald-500/20"
+                      : "border-sky-500/40 bg-sky-500/12 text-sky-100/90 hover:border-sky-300 hover:bg-sky-500/20"
                   }`}
-                  title={`ลากซ้าย-ขวาเพื่อขยับท่อนนี้ (${formatTenths(b.startMs)}) — ${b.text}`}
+                  title={`ลากซ้าย-ขวาเพื่อขยับท่อนนี้ (${formatTenths(effectiveStartMs)}) — ${b.text}`}
                 >
-                  <span className="mr-1.5 font-mono text-[10px] text-amber-300/90 tabular-nums">
-                    {formatTenths(b.startMs)}
+                  <span className="mr-1.5 font-mono text-[11px] text-amber-300/90 tabular-nums">
+                    {formatTenths(effectiveStartMs)}
                   </span>
                   <span>{b.text}</span>
                 </button>

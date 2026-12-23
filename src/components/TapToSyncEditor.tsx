@@ -43,6 +43,10 @@ import {
 } from "@/components/MultiTrackSyncTimeline";
 import { getChordDefinition } from "@/lib/chord-db";
 import { STRUM_PATTERNS } from "@/lib/strum-patterns";
+import { getLocalMedia } from "@/lib/local-db";
+import { parseMusicXmlScore, type BandScoreNote } from "@/lib/musicxml-parser";
+import { parseMidiFile } from "@/lib/audio/midi-parser";
+import { BandScorePlayer } from "@/lib/audio/band-synth";
 import {
   preloadGuitarSamples,
   strumChord,
@@ -92,6 +96,7 @@ function formatMs(ms: number): string {
 }
 
 export function TapToSyncEditor({
+  songId,
   songTitle,
   bpm,
   lines,
@@ -149,6 +154,84 @@ export function TapToSyncEditor({
   const [cutMarkAMs, setCutMarkAMs] = useState<number | null>(null);
   const [lyricClickMode, setLyricClickMode] = useState<"mark" | "seek">("mark");
   const [showBottomLyricList, setShowBottomLyricList] = useState(false);
+  const [midiMiniNotes, setMidiMiniNotes] = useState<BandScoreNote[]>([]);
+  const [audioSource, setAudioSource] = useState<"mp3" | "midi">("mp3");
+  const [lyricOffsetMs, setLyricOffsetMs] = useState<number>(() => {
+    if (typeof window === "undefined") return 0;
+    const saved = window.localStorage.getItem(`guitar-studio-lyric-offset-${songId}`);
+    const n = saved ? parseInt(saved, 10) : 0;
+    return Number.isFinite(n) ? n : 0;
+  });
+  const midiPlayerRef = useRef<BandScorePlayer | null>(null);
+
+  const handleLyricOffsetChange = useCallback(
+    (nextMs: number) => {
+      const rounded = Math.round(nextMs);
+      setLyricOffsetMs(rounded);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(`guitar-studio-lyric-offset-${songId}`, String(rounded));
+      }
+      setLastShiftMsg(
+        `ปรับ Offset เฉพาะเนื้อเพลงเป็น ${rounded >= 0 ? "+" : ""}${(rounded / 1000).toFixed(1)}s`
+      );
+    },
+    [songId]
+  );
+
+  // Load MIDI or MusicXML from IndexedDB to pre-render the MIDI Mini-Track & allow MP3/MIDI audio switching
+  useEffect(() => {
+    let cancelled = false;
+    getLocalMedia(songId).then(async (asset) => {
+      if (cancelled || !asset) return;
+      let notes: BandScoreNote[] = [];
+      let isMidi = false;
+      if (asset.midiBlob) {
+        try {
+          const parsedMidi = parseMidiFile(await asset.midiBlob.arrayBuffer());
+          notes = parsedMidi.notes;
+          isMidi = true;
+        } catch {
+          // fallback to MusicXML
+        }
+      }
+      if (notes.length === 0 && asset.musicXmlBlob) {
+        try {
+          const parsedXml = parseMusicXmlScore(await asset.musicXmlBlob.text());
+          notes = parsedXml.bandNotes;
+        } catch {
+          // ignore
+        }
+      }
+      if (!cancelled && notes.length > 0) {
+        setMidiMiniNotes(notes);
+        const bp = new BandScorePlayer();
+        bp.setNotes(notes, isMidi);
+        midiPlayerRef.current = bp;
+        void bp.preload();
+      }
+    });
+    return () => {
+      cancelled = true;
+      midiPlayerRef.current?.dispose();
+      midiPlayerRef.current = null;
+    };
+  }, [songId]);
+
+  // Sync MP3 vs MIDI audio source playback in Edit Sync
+  useEffect(() => {
+    const bp = midiPlayerRef.current;
+    if (!bp || midiMiniNotes.length === 0) return;
+    bp.setPlaybackRate(playbackRate);
+    bp.setVolume(backingVolume);
+    if (isPlaying && audioSource === "midi") {
+      engineRef.current?.setBackingVolume(0);
+      void bp.play(currentMs, playbackRate);
+    } else {
+      bp.pause();
+      engineRef.current?.setBackingVolume(backingVolume);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, audioSource, playbackRate, backingVolume, midiMiniNotes.length]);
   const prevWaveBackupRef = useRef<{ blob: Blob; waveform: WaveformData | null } | null>(null);
 
   const lastStrummedEventIdRef = useRef<string | null>(null);
@@ -1240,6 +1323,11 @@ export function TapToSyncEditor({
         }}
         onShiftTime={(deltaMs, mode) => handleShiftTime(deltaMs, mode)}
         onSnapCursorToNow={(mode) => handleSnapEventToNow(cursorIndex, mode)}
+        lyricOffsetMs={lyricOffsetMs}
+        onLyricOffsetChange={handleLyricOffsetChange}
+        midiNotes={midiMiniNotes}
+        audioSource={audioSource}
+        onAudioSourceChange={setAudioSource}
         onDeleteWaveRange={
           backingBlob && onBackingBlobReplaced
             ? (startMs, endMs) => void handleDeleteWaveRange(startMs, endMs)
