@@ -1503,7 +1503,13 @@ export function TapToSyncEditor({
         onSelectEvent={(idx) => {
           setCursorIndex(idx);
           const ev = chordEvents[idx];
-          if (ev && guideEnabled) previewChordSound(ev.chord);
+          if (ev) {
+            if (guideEnabled) previewChordSound(ev.chord);
+            lineRowRefs.current.get(ev.lineIndex)?.scrollIntoView({
+              behavior: "smooth",
+              block: "nearest",
+            });
+          }
         }}
         onBeginDragHistory={() => pushHistory(eventsRef.current)}
         onShiftAllLive={(updated, msg) => {
@@ -2148,6 +2154,14 @@ export function TapToSyncEditor({
 
             const isEditingThisRow = editingRowIdx === line.lineIndex;
 
+            const jumpToRow = () => {
+              if (firstLineEventIdx >= 0) {
+                setCursorIndex(firstLineEventIdx);
+                const ev = chordEvents[firstLineEventIdx];
+                if (ev) handleSeek(ev.timestampMs);
+              }
+            };
+
             return (
               <div
                 key={line.lineIndex}
@@ -2155,7 +2169,8 @@ export function TapToSyncEditor({
                   if (el) lineRowRefs.current.set(line.lineIndex, el);
                   else lineRowRefs.current.delete(line.lineIndex);
                 }}
-                className={`group/row flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 transition-colors ${
+                onClick={jumpToRow}
+                className={`cursor-pointer group/row flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 transition-colors ${
                   isPlayingLine
                     ? "bg-emerald-500/10 ring-1 ring-emerald-500/35"
                     : hasSelectedEvent
@@ -2213,7 +2228,8 @@ export function TapToSyncEditor({
                         {seg.chord && ev && (
                           <button
                             type="button"
-                            onClick={() => {
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setCursorIndex(evIdx);
                               if (lyricClickMode === "mark") {
                                 handleSnapEventToNow(evIdx, dragAffectMode);
@@ -2258,17 +2274,21 @@ export function TapToSyncEditor({
                 </div>
                 )}
                 {!isEditingThisRow && (
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex items-center gap-1 shrink-0"
+                  >
                     {onRawChordTextChange && (
                       <>
                         <button
                           type="button"
                           onClick={() => {
+                            jumpToRow();
                             setEditingRowDraft(rawLines[line.lineIndex] ?? "");
                             setEditingRowIdx(line.lineIndex);
                           }}
                           className="cursor-pointer rounded-md border border-white/15 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-sky-400/60 hover:text-sky-200 transition-colors"
-                          title="พิมพ์แก้เนื้อ/คอร์ดบรรทัดนี้ตรงๆ โดยคงเวลาบรรทัดอื่นครบ"
+                          title="พิมพ์แก้เนื้อ/คอร์ดบรรทัดนี้ตรงๆ และกระโดดเส้นเวลาไปที่บรรทัดนี้ทันที"
                         >
                           แก้
                         </button>
