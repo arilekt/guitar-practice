@@ -31,6 +31,42 @@ const FINGER_COLORS: Record<number, string> = {
 };
 
 const INLAY_FRETS = new Set([3, 5, 7, 9, 12, 15]);
+const STANDARD_OPEN_MIDI = [40, 45, 50, 55, 59, 64] as const;
+const PC_TO_DIATONIC: ReadonlyArray<{ step: number; sharp: boolean }> = [
+  { step: 0, sharp: false },
+  { step: 0, sharp: true },
+  { step: 1, sharp: false },
+  { step: 1, sharp: true },
+  { step: 2, sharp: false },
+  { step: 3, sharp: false },
+  { step: 3, sharp: true },
+  { step: 4, sharp: false },
+  { step: 4, sharp: true },
+  { step: 5, sharp: false },
+  { step: 5, sharp: true },
+  { step: 6, sharp: false },
+];
+
+function scaleNoteToSheetPos(stringIndex: number, fret: number) {
+  const soundingMidi = (STANDARD_OPEN_MIDI[stringIndex] ?? 40) + fret;
+  const written = soundingMidi + 12;
+  const octave = Math.floor(written / 12) - 1;
+  const pc = ((written % 12) + 12) % 12;
+  const info = PC_TO_DIATONIC[pc];
+  const diatonic = octave * 7 + info.step;
+  // Bottom staff line E4 (diatonic 30) @ y=82px; top staff line F5 (diatonic 38) @ y=34px (6px/step)
+  const yPx = Math.max(12, Math.min(134, 82 - (diatonic - 30) * 6));
+  return { diatonic, yPx, sharp: info.sharp };
+}
+
+const TAB_ROWS_TOP_DOWN = [
+  { stringIndex: 5, label: "e", color: "#38bdf8" },
+  { stringIndex: 4, label: "B", color: "#a78bfa" },
+  { stringIndex: 3, label: "G", color: "#fbbf24" },
+  { stringIndex: 2, label: "D", color: "#fb7185" },
+  { stringIndex: 1, label: "A", color: "#34d399" },
+  { stringIndex: 0, label: "E", color: "#fb923c" },
+];
 const NECK_LEFT_X = 12;
 const NUM_FRETS = 15;
 const FRET_W = 42.5;
@@ -47,6 +83,7 @@ export function ScalePracticePanel() {
   const [direction, setDirection] = useState<RunDirection>("up-down");
   const [bpm, setBpm] = useState<number>(75);
   const [labelMode, setLabelMode] = useState<"finger" | "note">("finger");
+  const [notationView, setNotationView] = useState<"tab" | "sheet">("tab");
   const [isPlaying, setIsPlaying] = useState(false);
   const [activeStepIdx, setActiveStepIdx] = useState<number>(0);
 
@@ -158,73 +195,41 @@ export function ScalePracticePanel() {
         </div>
       </div>
 
-      {/* Scale Cards (Warm-up -> Easy -> Intermediate) */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        {SCALES.map((sc) => {
-          const active = sc.id === scaleId;
-          return (
-            <button
-              key={sc.id}
-              type="button"
-              onClick={() => handleSelectScale(sc.id)}
-              className={`cursor-pointer rounded-xl border p-2.5 text-left transition-colors ${
-                active
-                  ? "border-amber-500/60 bg-amber-500/12"
-                  : "border-white/[0.07] bg-[#0e1013] hover:border-white/20"
-              }`}
+      {/* Compact Control Bar: Scale Dropdown + Key + Direction + BPM + Label Mode */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-white/[0.07] bg-[#0e1013] px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="flex items-center gap-1.5">
+            <span className="text-zinc-400">สเกล:</span>
+            <select
+              value={scaleId}
+              onChange={(e) => handleSelectScale(e.target.value as ScaleId)}
+              aria-label="เลือกสเกล"
+              className="cursor-pointer rounded-lg border border-white/15 bg-[#161920] px-2.5 py-1 text-xs font-medium text-stone-100 focus:border-amber-500 focus:outline-none"
             >
-              <div className="flex items-center justify-between gap-1">
-                <span
-                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                    sc.level === "วอร์มนิ้ว"
-                      ? "bg-amber-500/15 text-amber-300"
-                      : sc.level === "ง่าย"
-                      ? "bg-emerald-500/15 text-emerald-300"
-                      : sc.level === "พื้นฐาน"
-                      ? "bg-sky-500/15 text-sky-300"
-                      : "bg-violet-500/15 text-violet-300"
-                  }`}
-                >
-                  {sc.level}
-                </span>
-                <span className="font-mono text-[10px] text-zinc-500">
-                  {sc.intervals.length} โน้ต
-                </span>
-              </div>
-              <div
-                className={`mt-1.5 text-xs font-semibold truncate ${
-                  active ? "text-amber-300" : "text-stone-200"
+              {SCALES.map((sc) => (
+                <option key={sc.id} value={sc.id}>
+                  [{sc.level}] {sc.name} — {sc.thaiName}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="flex items-center gap-1">
+            <span className="text-zinc-400 mr-0.5">คีย์:</span>
+            {SCALE_KEYS.map((k) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setRootKey(k)}
+                className={`cursor-pointer rounded-md px-2 py-1 font-mono text-xs font-semibold transition-colors ${
+                  rootKey === k
+                    ? "bg-amber-500 text-zinc-950"
+                    : "bg-[#181b21] text-zinc-300 hover:text-white"
                 }`}
               >
-                {sc.name}
-              </div>
-              <div className="text-[11px] text-zinc-400 truncate">{sc.thaiName}</div>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Key + Direction + BPM + Label Mode */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#0e1013] px-3.5 py-2.5 text-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <span className="text-zinc-400">คีย์:</span>
-            <div className="flex items-center gap-1">
-              {SCALE_KEYS.map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => setRootKey(k)}
-                  className={`cursor-pointer rounded-md px-2 py-1 font-mono text-xs font-semibold transition-colors ${
-                    rootKey === k
-                      ? "bg-amber-500 text-zinc-950"
-                      : "bg-[#181b21] text-zinc-300 hover:text-white"
-                  }`}
-                >
-                  {k}
-                </button>
-              ))}
-            </div>
+                {k}
+              </button>
+            ))}
           </div>
 
           <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#14171d] p-0.5">
@@ -291,6 +296,188 @@ export function ScalePracticePanel() {
         </label>
       </div>
 
+      {/* Scale TAB / Standard 5-Line Sheet Note Panel (replaces old scale cards above fretboard) */}
+      <div className="rounded-xl border border-white/[0.08] bg-[#0b0d11] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#12141a] px-3.5 py-1.5 text-[11px] text-zinc-400">
+          <div className="flex items-center gap-2">
+            <span className="font-mono font-semibold text-amber-300">
+              {rootKey} {scaleDef.name}
+            </span>
+            <div className="flex items-center rounded-md border border-white/10 bg-[#0b0d11] p-0.5 text-[10px]">
+              <button
+                type="button"
+                onClick={() => setNotationView("tab")}
+                className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                  notationView === "tab"
+                    ? "bg-rose-500 text-white"
+                    : "text-zinc-400 hover:text-stone-200"
+                }`}
+              >
+                TAB
+              </button>
+              <button
+                type="button"
+                onClick={() => setNotationView("sheet")}
+                className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                  notationView === "sheet"
+                    ? "bg-amber-500 text-zinc-950"
+                    : "text-zinc-400 hover:text-stone-200"
+                }`}
+              >
+                Sheet Note
+              </button>
+            </div>
+          </div>
+          <span className="text-zinc-500">
+            คลิกโน้ตบนบรรทัดเพื่อฟังเสียง (0 = ดีดสายเปล่า · สีทอง = โน้ต Root {rootKey})
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <div
+            className="relative h-[146px] select-none"
+            style={{ minWidth: `${Math.max(680, notes.length * 46 + 70)}px` }}
+          >
+            {notationView === "tab" ? (
+              <>
+                <div className="absolute inset-y-0 left-0 z-20 flex w-9 flex-col justify-between bg-[#12141a]/95 border-r border-white/10 py-3.5 text-center font-mono text-xs font-bold">
+                  {TAB_ROWS_TOP_DOWN.map((st) => (
+                    <span key={st.label} style={{ color: st.color }}>
+                      {st.label}
+                    </span>
+                  ))}
+                </div>
+                <div className="pointer-events-none absolute inset-y-0 left-9 right-0 flex flex-col justify-between py-[22px]">
+                  {TAB_ROWS_TOP_DOWN.map((st) => (
+                    <div key={st.label} className="h-px w-full bg-white/[0.16]" />
+                  ))}
+                </div>
+                {notes.map((n, idx) => {
+                  const row = 5 - n.stringIndex;
+                  const topPx = 22 + row * 20.4;
+                  const leftPct = ((idx + 0.65) / Math.max(1, notes.length + 0.3)) * 100;
+                  const isActive = idx === activeNoteIdx;
+                  return (
+                    <button
+                      key={`sc-tab-${idx}`}
+                      type="button"
+                      onClick={() => void handleClickNote(idx)}
+                      style={{ left: `calc(36px + (100% - 48px) * ${leftPct / 100})`, top: `${topPx}px` }}
+                      className={`cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 flex h-[22px] min-w-[22px] items-center justify-center rounded-full px-1 font-mono text-xs font-bold tabular-nums transition-transform ${
+                        isActive
+                          ? "z-10 scale-125 bg-rose-500 text-white ring-2 ring-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.9)]"
+                          : n.isRoot
+                          ? "bg-amber-500/20 text-amber-300 border border-amber-400/60 hover:scale-110"
+                          : n.fret === 0
+                          ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 hover:scale-110"
+                          : "bg-[#0b0d11]/95 text-stone-100 hover:scale-110 hover:text-rose-300"
+                      }`}
+                      title={`${n.noteName} · สาย ${6 - n.stringIndex} ${
+                        n.fret === 0 ? "สายเปล่า (0)" : `เฟรต ${n.fret}`
+                      }`}
+                    >
+                      {n.fret}
+                    </button>
+                  );
+                })}
+              </>
+            ) : (
+              <>
+                <div className="absolute inset-y-0 left-0 z-20 flex w-10 flex-col items-center justify-start bg-[#12141a]/95 border-r border-white/10 pt-[24px] text-amber-300/90">
+                  <span className="text-[46px] leading-[48px] font-serif select-none">𝄞</span>
+                  <span className="-mt-1 font-mono text-[9px] font-bold text-amber-400/80">8vb</span>
+                </div>
+                <div className="pointer-events-none absolute inset-0 left-10">
+                  {[34, 46, 58, 70, 82].map((y) => (
+                    <div
+                      key={`sc-staff-${y}`}
+                      style={{ top: `${y}px` }}
+                      className="absolute inset-x-0 h-px bg-white/[0.22]"
+                    />
+                  ))}
+                </div>
+                {notes.map((n, idx) => {
+                  const { diatonic, yPx, sharp } = scaleNoteToSheetPos(n.stringIndex, n.fret);
+                  const leftPct = ((idx + 0.65) / Math.max(1, notes.length + 0.3)) * 100;
+                  const isActive = idx === activeNoteIdx;
+                  const stemUp = yPx >= 58;
+                  const ledgerYs: number[] = [];
+                  if (diatonic <= 28) {
+                    for (let d = 28; d >= diatonic; d -= 2) {
+                      const ly = 82 - (d - 30) * 6;
+                      if (ly <= 136) ledgerYs.push(ly);
+                    }
+                  } else if (diatonic >= 40) {
+                    for (let d = 40; d <= diatonic; d += 2) {
+                      const ly = 82 - (d - 30) * 6;
+                      if (ly >= 8) ledgerYs.push(ly);
+                    }
+                  }
+
+                  return (
+                    <React.Fragment key={`sc-sheet-${idx}`}>
+                      {ledgerYs.map((ly) => (
+                        <div
+                          key={`sc-lg-${idx}-${ly}`}
+                          style={{
+                            left: `calc(40px + (100% - 54px) * ${leftPct / 100} - 8px)`,
+                            top: `${ly}px`,
+                          }}
+                          className="pointer-events-none absolute h-px w-4 bg-white/35"
+                        />
+                      ))}
+                      <div
+                        style={{
+                          left: `calc(40px + (100% - 54px) * ${leftPct / 100} + ${
+                            stemUp ? 4.5 : -5.5
+                          }px)`,
+                          top: `${stemUp ? Math.max(6, yPx - 24) : yPx}px`,
+                          height: "24px",
+                        }}
+                        className={`pointer-events-none absolute w-[1.5px] ${
+                          isActive ? "bg-rose-400" : "bg-stone-200/80"
+                        }`}
+                      />
+                      {sharp && (
+                        <span
+                          style={{
+                            left: `calc(40px + (100% - 54px) * ${leftPct / 100} - 14px)`,
+                            top: `${yPx - 8}px`,
+                          }}
+                          className={`pointer-events-none absolute font-serif text-[11px] font-bold ${
+                            isActive ? "text-rose-300" : "text-amber-300/90"
+                          }`}
+                        >
+                          ♯
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleClickNote(idx)}
+                        style={{
+                          left: `calc(40px + (100% - 54px) * ${leftPct / 100})`,
+                          top: `${yPx}px`,
+                        }}
+                        className={`cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 h-[9px] w-[12px] rounded-full -rotate-12 transition-transform ${
+                          isActive
+                            ? "z-10 scale-125 bg-rose-500 ring-2 ring-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.9)]"
+                            : n.isRoot
+                            ? "bg-amber-400 hover:scale-110"
+                            : "bg-stone-100 hover:bg-amber-300 hover:scale-110"
+                        }`}
+                        title={`${n.noteName} · สาย ${6 - n.stringIndex} ${
+                          n.fret === 0 ? "สายเปล่า (0)" : `เฟรต ${n.fret}`
+                        }`}
+                      />
+                    </React.Fragment>
+                  );
+                })}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* Realistic Horizontal Rosewood Fretboard (15 Frets, Click any note to hear) */}
       <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] px-3 py-2.5 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 px-1">
@@ -299,7 +486,7 @@ export function ScalePracticePanel() {
           </span>
           <span className="inline-flex items-center gap-1.5 text-zinc-400">
             <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-            คลิกที่โน้ตบนคอกีตาร์เพื่อฟังเสียงทีละตัว (วงทอง = โน้ต Root {rootKey})
+            คลิกที่โน้ตเพื่อฟังเสียง (0 สีเขียว = ดีดสายเปล่า · วงทอง = โน้ต Root {rootKey})
           </span>
         </div>
 
