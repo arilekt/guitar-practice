@@ -280,24 +280,11 @@ export class BandScorePlayer {
                     kit: "FluidR3_GM",
                     volume: 127,
                     extraGain: 2.0,
-                    loadLoopData: true,
                     destination: gain,
                   }).load;
                   channel.instruments.set(instName, sf);
                 } catch {
-                  // Fallback without loadLoopData if instrument fails
-                  try {
-                    const sf = await new Soundfont(ctx, {
-                      instrument: instName,
-                      kit: "FluidR3_GM",
-                      volume: 127,
-                      extraGain: 2.0,
-                      destination: gain,
-                    }).load;
-                    channel.instruments.set(instName, sf);
-                  } catch {
-                    // ignore
-                  }
+                  // ignore
                 }
               })()
             );
