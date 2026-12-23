@@ -212,7 +212,8 @@ export class BandScorePlayer {
   private tickScheduler = () => {
     if (!this.isPlaying || !this.ctx) return;
     const ctx = this.ctx;
-    const lookaheadMs = 160;
+    // Generous 320ms lookahead so Web Audio hardware clock plays smoothly even if React renders
+    const lookaheadMs = 320;
     const currentSongMs = this.getCurrentSongMs();
     const horizonSongMs = currentSongMs + lookaheadMs * this.playbackRate;
 
@@ -333,17 +334,26 @@ export class BandScorePlayer {
 
     this.tickScheduler();
     if (this.timerId !== null) window.clearInterval(this.timerId);
-    this.timerId = window.setInterval(this.tickScheduler, 30);
+    this.timerId = window.setInterval(this.tickScheduler, 50);
   }
 
-  syncClock(songMs: number) {
+  syncClock(songMs: number, forceSeek = false) {
     if (!this.isPlaying || !this.ctx) return;
     const drift = Math.abs(songMs - this.getCurrentSongMs());
-    if (drift > 55) {
-      this.startSongMs = songMs;
-      this.startAudioTime = this.ctx.currentTime;
-      this.nextNoteIdx = this.findIndexForMs(Math.max(0, songMs));
+    // Never reset on normal HTMLAudioElement 40-120ms jitter; only on real seek or >350ms drift
+    if (!forceSeek && drift <= 350) return;
+
+    try {
+      this.rhythmInst?.stop();
+      this.leadInst?.stop();
+      this.bassInst?.stop();
+    } catch {
+      // ignore
     }
+    this.startSongMs = songMs;
+    this.startAudioTime = this.ctx.currentTime;
+    this.nextNoteIdx = this.findIndexForMs(Math.max(0, songMs));
+    this.tickScheduler();
   }
 
   pause() {

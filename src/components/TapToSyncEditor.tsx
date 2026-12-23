@@ -215,7 +215,7 @@ export function TapToSyncEditor({
       if (typeof window !== "undefined") {
         window.localStorage.setItem(`guitar-studio-score-offset-${songId}`, String(rounded));
       }
-      midiPlayerRef.current?.syncClock(currentMs - rounded);
+      midiPlayerRef.current?.syncClock(currentMs - rounded, true);
       setLastShiftMsg(
         `ตั้งจุดเริ่ม MIDI/TAB เป็น ${rounded >= 0 ? "+" : ""}${(rounded / 1000).toFixed(2)}s (ใช้ค่านี้ในหน้าห้องซ้อมอัตโนมัติ)`
       );
@@ -524,7 +524,7 @@ export function TapToSyncEditor({
     timerBaseMsRef.current = clamped;
     timerStartRef.current = performance.now();
     engineRef.current?.seekMs(clamped);
-    midiPlayerRef.current?.syncClock(clamped - midiOffsetMsRef.current);
+    midiPlayerRef.current?.syncClock(clamped - midiOffsetMsRef.current, true);
   };
 
   const getLiveMs = useCallback(() => {
