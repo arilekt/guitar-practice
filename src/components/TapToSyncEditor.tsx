@@ -441,10 +441,16 @@ export function TapToSyncEditor({
   }, [isPlaying, playingLineIndex]);
 
   useEffect(() => {
+    let lastUiTickAt = 0;
     const engine = new BackingAudioEngine({
       onTimeUpdate: (ms) => {
-        setCurrentMs(ms);
         midiPlayerRef.current?.syncClock(ms - midiOffsetMsRef.current);
+        const now = performance.now();
+        // Throttle Edit Sync React state to ~15fps (every 65ms) so heavy 3-track DOM + lyric list never lag behind MP3
+        if (now - lastUiTickAt >= 65) {
+          lastUiTickAt = now;
+          setCurrentMs(ms);
+        }
       },
       onEnded: () => setIsPlaying(false),
     });
