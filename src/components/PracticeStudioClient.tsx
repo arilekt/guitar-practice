@@ -820,54 +820,56 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
   useEffect(() => () => stopVirtualClock(), [stopVirtualClock]);
 
-  // Sync full-band MIDI/MusicXML AudioContext player with playback, mix mode & per-track Mixer
+  // Sync BandScorePlayer volume without restarting playback
+  useEffect(() => {
+    if (!hasBandScore) return;
+    bandPlayerRef.current?.setVolume(synthVolume);
+  }, [hasBandScore, synthVolume]);
+
+  // Sync BandScorePlayer playback speed
+  useEffect(() => {
+    if (!hasBandScore) return;
+    bandPlayerRef.current?.setPlaybackRate(playbackRate);
+  }, [hasBandScore, playbackRate]);
+
+  // Sync per-track Solo/Mute & Mix mode instantaneously via GainNode (no play/pause restart!)
+  useEffect(() => {
+    const bp = bandPlayerRef.current;
+    if (!bp || !hasBandScore || bandTracks.length === 0) return;
+
+    if (soloTrackId) {
+      bp.setEnabledTrackIds([soloTrackId]);
+    } else if (audioMixMode === "mix") {
+      // In Mix mode (MP3 + Guide), default to Guitar tracks only so Drums/Bass don't clash with MP3
+      const guitarTracks = bandTracks.filter(
+        (t) => (t.role === "rhythm" || t.role === "lead") && !mutedTracks[t.trackId]
+      );
+      const rhythmOnly = guitarTracks.filter((t) => t.role === "rhythm");
+      const chosen =
+        rhythmOnly.length > 0
+          ? rhythmOnly
+          : guitarTracks.length > 0
+          ? guitarTracks
+          : bandTracks.filter((t) => !mutedTracks[t.trackId]);
+      bp.setEnabledTrackIds(chosen.map((t) => t.trackId));
+    } else {
+      // In Guide-only mode, play all unmuted band tracks
+      bp.setEnabledTrackIds(
+        bandTracks.filter((t) => !mutedTracks[t.trackId]).map((t) => t.trackId)
+      );
+    }
+  }, [hasBandScore, audioMixMode, bandTracks, mutedTracks, soloTrackId]);
+
+  // Start / stop BandScorePlayer ONLY when play state or guide mode actually changes
   useEffect(() => {
     const bp = bandPlayerRef.current;
     if (!bp || !hasBandScore) return;
-    bp.setVolume(synthVolume);
-    bp.setPlaybackRate(playbackRate);
-
-    if (bandTracks.length > 0) {
-      if (soloTrackId) {
-        bp.setEnabledTrackIds([soloTrackId]);
-      } else if (audioMixMode === "mix") {
-        // In Mix mode (MP3 + Guide), default to Guitar tracks only so Drums/Bass don't clash with MP3
-        const guitarTracks = bandTracks.filter(
-          (t) => (t.role === "rhythm" || t.role === "lead") && !mutedTracks[t.trackId]
-        );
-        const rhythmOnly = guitarTracks.filter((t) => t.role === "rhythm");
-        const chosen =
-          rhythmOnly.length > 0
-            ? rhythmOnly
-            : guitarTracks.length > 0
-            ? guitarTracks
-            : bandTracks.filter((t) => !mutedTracks[t.trackId]);
-        bp.setEnabledTrackIds(chosen.map((t) => t.trackId));
-      } else {
-        // In Guide-only mode, play all unmuted band tracks
-        bp.setEnabledTrackIds(
-          bandTracks.filter((t) => !mutedTracks[t.trackId]).map((t) => t.trackId)
-        );
-      }
-    }
-
     if (isPlaying && synthEnabled) {
       void bp.play(currentMsRef.current - scoreOffsetMsRef.current, playbackRate);
     } else {
       bp.pause();
     }
-  }, [
-    isPlaying,
-    synthEnabled,
-    audioMixMode,
-    hasBandScore,
-    synthVolume,
-    playbackRate,
-    bandTracks,
-    mutedTracks,
-    soloTrackId,
-    scoreOffsetMs,
-  ]);
+  }, [isPlaying, synthEnabled, hasBandScore]);
 
   const handleSeekMs = useCallback(
     (ms: number) => {
@@ -878,7 +880,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       if (hasLocalBacking && engineRef.current) {
         engineRef.current.seekMs(clamped);
       }
-      bandPlayerRef.current?.syncClock(clamped - scoreOffsetMsRef.current);
+      bandPlayerRef.current?.syncClock(clamped - scoreOffsetMsRef.current, true);
       tickRef.current(clamped, false);
     },
     [hasLocalBacking, durationMs]

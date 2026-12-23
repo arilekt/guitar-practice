@@ -165,6 +165,7 @@ export class BandScorePlayer {
   private nextNoteIdx = 0;
   private lastMutedChuckMs = -999;
   private timerId: number | null = null;
+  private playToken = 0;
 
   setNotes(notes: BandScoreNote[], isPreBakedMidi = false) {
     this.scoreVersion++;
@@ -263,7 +264,7 @@ export class BandScorePlayer {
     }
 
     const totalDurSec = Math.min(600, Math.max(1, maxEndMs / 1000 + 2.0));
-    const sampleRate = 44100;
+    const sampleRate = 32000;
     const totalSamples = Math.ceil(totalDurSec * sampleRate);
 
     this.stemRenderPromise = (async () => {
@@ -665,23 +666,28 @@ export class BandScorePlayer {
   async play(startMs: number, playbackRate = 1.0): Promise<void> {
     if (this.notes.length === 0) return;
     this.pause();
+    const myToken = ++this.playToken;
 
     const ctx = await unlockAudioContext();
+    if (myToken !== this.playToken) return;
     this.ctx = ctx;
     this.ensureMasterBus(ctx);
     this.playbackRate = Math.max(0.25, Math.min(2, playbackRate));
 
-    // At 1.0x speed, prefer pre-rendered sample-locked AudioBuffer stems (0% JS stutter, 0ms drift!)
+    // At 1.0x speed, use pre-rendered sample-locked AudioBuffer stems immediately if ready!
+    // Never block play() waiting for offline rendering: start live GM immediately if stems are still rendering.
     if (Math.abs(this.playbackRate - 1.0) < 0.01) {
-      await this.ensureStemsRendered();
       if (this.stemsReady && this.renderedStems.size > 0) {
         this.startStemPlayback(ctx, startMs);
         return;
       }
+      // Kick off background stem rendering if not already started
+      void this.ensureStemsRendered();
     }
 
-    // Slow practice speed (0.5x..0.85x) or offline fallback: pitch-preserving live GM SoundFont
+    // Immediate non-pumping live GM SoundFont playback (used at 0.5x..0.85x or while stems pre-render)
     await this.ensureLiveInstruments();
+    if (myToken !== this.playToken) return;
     this.startSongMs = startMs;
     this.startAudioTime = ctx.currentTime;
     this.nextNoteIdx = this.findIndexForMs(Math.max(0, startMs));
@@ -710,6 +716,7 @@ export class BandScorePlayer {
   }
 
   pause() {
+    this.playToken++;
     this.isPlaying = false;
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
