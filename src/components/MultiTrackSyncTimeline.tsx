@@ -31,6 +31,8 @@ interface MultiTrackSyncTimelineProps {
   onLyricOffsetChange?: (nextMs: number) => void;
   /** Optional pre-rendered MIDI / MusicXML notes for the Mini-Track visual strip */
   midiNotes?: Array<{ timeMs: number; durationMs: number; role: string }>;
+  midiOffsetMs?: number;
+  onMidiOffsetChange?: (nextMs: number) => void;
   audioSource?: "mp3" | "midi";
   onAudioSourceChange?: (src: "mp3" | "midi") => void;
   onAiDetectSectionPins?: (
@@ -110,6 +112,8 @@ export function MultiTrackSyncTimeline({
   lyricOffsetMs = 0,
   onLyricOffsetChange,
   midiNotes = [],
+  midiOffsetMs = 0,
+  onMidiOffsetChange,
   audioSource = "mp3",
   onAudioSourceChange,
   onAiDetectSectionPins,
@@ -620,23 +624,25 @@ export function MultiTrackSyncTimeline({
     for (let i = 0; i < midiNotes.length; i++) {
       const n = midiNotes[i];
       if (n.role === "vocals" || n.role === "other") continue;
-      const x = (n.timeMs / totalAxisMs) * w;
+      const shiftedMs = n.timeMs + midiOffsetMs;
+      if (shiftedMs + n.durationMs < 0 || shiftedMs > totalAxisMs) continue;
+      const x = (shiftedMs / totalAxisMs) * w;
       const nw = Math.max(1.5, Math.min(28, (n.durationMs / totalAxisMs) * w));
       if (n.role === "rhythm") {
-        ctx.fillStyle = "rgba(167, 139, 250, 0.85)";
-        ctx.fillRect(x, 8, nw, 8);
+        ctx.fillStyle = "rgba(167, 139, 250, 0.88)";
+        ctx.fillRect(x, 30, nw, 10);
       } else if (n.role === "lead") {
-        ctx.fillStyle = "rgba(56, 189, 248, 0.9)";
-        ctx.fillRect(x, 18, nw, 6);
+        ctx.fillStyle = "rgba(56, 189, 248, 0.92)";
+        ctx.fillRect(x, 42, nw, 8);
       } else if (n.role === "bass") {
-        ctx.fillStyle = "rgba(52, 211, 153, 0.65)";
-        ctx.fillRect(x, 26, nw, 5);
+        ctx.fillStyle = "rgba(52, 211, 153, 0.7)";
+        ctx.fillRect(x, 52, nw, 6);
       } else if (n.role === "drums") {
-        ctx.fillStyle = "rgba(251, 191, 36, 0.55)";
-        ctx.fillRect(x, 33, 1.5, 5);
+        ctx.fillStyle = "rgba(251, 191, 36, 0.65)";
+        ctx.fillRect(x, 60, 1.8, 7);
       }
     }
-  }, [midiNotes, totalAxisMs, zoom]);
+  }, [midiNotes, midiOffsetMs, totalAxisMs, zoom]);
 
   // Global pointer move/up for dragging individual chords, lyric blocks, or stretch handle
   useEffect(() => {
@@ -1137,15 +1143,67 @@ export function MultiTrackSyncTimeline({
             )}
           </div>
 
-          {/* TRACK 1b: Pre-rendered MIDI / MusicXML Mini-Track (when score is loaded) */}
+          {/* TRACK 1b: Pre-rendered MIDI / MusicXML Mini-Track (with inline shift controls synced to /play) */}
           {midiNotes.length > 0 && (
             <div
               onClick={handleRulerOrWaveClick}
-              className="relative h-[44px] cursor-pointer border-b border-white/[0.08] bg-[#0c0e18]"
+              className="relative h-[74px] cursor-pointer border-b border-violet-500/35 bg-[#0d0e1a]"
             >
-              <span className="sticky left-2 top-1 z-20 inline-block rounded bg-black/75 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-300 pointer-events-none">
-                MIDI Mini-Track ({midiNotes.length} โน้ต · ม่วง=Rhythm ฟ้า=Lead เขียว=Bass เหลือง=Drums)
-              </span>
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                className="sticky left-2 top-1 z-20 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-violet-500/35 bg-[#121024]/95 px-2 py-0.5 text-[10px] shadow max-w-[calc(100vw-48px)]"
+              >
+                <span className="font-mono font-bold text-violet-300">
+                  MIDI / TAB ({midiNotes.length})
+                </span>
+                <span className="rounded bg-[#0b0c0e] px-1.5 py-0.5 font-mono font-semibold text-amber-300 tabular-nums">
+                  {midiOffsetMs >= 0 ? "+" : ""}
+                  {(midiOffsetMs / 1000).toFixed(2)}s
+                </span>
+                {onMidiOffsetChange && (
+                  <div className="flex items-center gap-0.5 font-mono">
+                    {[
+                      { label: "-1s", ms: -1000 },
+                      { label: "-0.1s", ms: -100 },
+                      { label: "-25ms", ms: -25 },
+                      { label: "+25ms", ms: 25 },
+                      { label: "+0.1s", ms: 100 },
+                      { label: "+1s", ms: 1000 },
+                    ].map((btn) => (
+                      <button
+                        key={`midi-${btn.label}`}
+                        type="button"
+                        onClick={() => onMidiOffsetChange(midiOffsetMs + btn.ms)}
+                        className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] font-semibold tabular-nums transition-colors active:scale-95 ${
+                          btn.ms < 0
+                            ? "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                            : "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                        }`}
+                      >
+                        {btn.label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => onMidiOffsetChange(currentMs)}
+                      className="cursor-pointer ml-1 rounded border border-violet-400/60 bg-violet-500/25 px-2 py-0.5 font-sans text-[10px] font-semibold text-violet-100 hover:bg-violet-500/35"
+                      title="เลื่อนจุดเริ่ม MIDI/TAB ทั้งหมดมาตรงเส้นเหลืองปัจจุบัน (จำค่าใช้ในหน้าห้องซ้อมอัตโนมัติ)"
+                    >
+                      เริ่มตรงเส้นเหลือง ({formatTenths(currentMs)})
+                    </button>
+                    {midiOffsetMs !== 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onMidiOffsetChange(0)}
+                        className="cursor-pointer rounded border border-white/15 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white"
+                      >
+                        0
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
               <canvas ref={midiCanvasRef} className="absolute inset-0 h-full w-full block" />
             </div>
           )}

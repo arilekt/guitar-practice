@@ -162,7 +162,29 @@ export function TapToSyncEditor({
     const n = saved ? parseInt(saved, 10) : 0;
     return Number.isFinite(n) ? n : 0;
   });
+  // Shared MIDI / TAB start offset key (`guitar-studio-score-offset-${songId}`) also read by PracticeStudioClient
+  const [midiOffsetMs, setMidiOffsetMs] = useState<number>(() => {
+    if (typeof window === "undefined") return 0;
+    const saved = window.localStorage.getItem(`guitar-studio-score-offset-${songId}`);
+    const n = saved ? parseInt(saved, 10) : 0;
+    return Number.isFinite(n) ? n : 0;
+  });
   const midiPlayerRef = useRef<BandScorePlayer | null>(null);
+
+  const handleMidiOffsetChange = useCallback(
+    (nextMs: number) => {
+      const rounded = Math.round(nextMs);
+      setMidiOffsetMs(rounded);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(`guitar-studio-score-offset-${songId}`, String(rounded));
+      }
+      midiPlayerRef.current?.syncClock(currentMs - rounded);
+      setLastShiftMsg(
+        `ตั้งจุดเริ่ม MIDI/TAB เป็น ${rounded >= 0 ? "+" : ""}${(rounded / 1000).toFixed(2)}s (ใช้ค่านี้ในหน้าห้องซ้อมอัตโนมัติ)`
+      );
+    },
+    [songId, currentMs]
+  );
 
   const handleLyricOffsetChange = useCallback(
     (nextMs: number) => {
@@ -217,7 +239,7 @@ export function TapToSyncEditor({
     };
   }, [songId]);
 
-  // Sync MP3 vs MIDI audio source playback in Edit Sync
+  // Sync MP3 vs MIDI audio source playback in Edit Sync (respecting midiOffsetMs)
   useEffect(() => {
     const bp = midiPlayerRef.current;
     if (!bp || midiMiniNotes.length === 0) return;
@@ -225,13 +247,13 @@ export function TapToSyncEditor({
     bp.setVolume(backingVolume);
     if (isPlaying && audioSource === "midi") {
       engineRef.current?.setBackingVolume(0);
-      void bp.play(currentMs, playbackRate);
+      void bp.play(currentMs - midiOffsetMs, playbackRate);
     } else {
       bp.pause();
       engineRef.current?.setBackingVolume(backingVolume);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, audioSource, playbackRate, backingVolume, midiMiniNotes.length]);
+  }, [isPlaying, audioSource, playbackRate, backingVolume, midiMiniNotes.length, midiOffsetMs]);
   const prevWaveBackupRef = useRef<{ blob: Blob; waveform: WaveformData | null } | null>(null);
 
   const lastStrummedEventIdRef = useRef<string | null>(null);
@@ -1326,6 +1348,8 @@ export function TapToSyncEditor({
         lyricOffsetMs={lyricOffsetMs}
         onLyricOffsetChange={handleLyricOffsetChange}
         midiNotes={midiMiniNotes}
+        midiOffsetMs={midiOffsetMs}
+        onMidiOffsetChange={handleMidiOffsetChange}
         audioSource={audioSource}
         onAudioSourceChange={setAudioSource}
         onDeleteWaveRange={
