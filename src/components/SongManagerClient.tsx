@@ -2021,6 +2021,12 @@ export function SongManagerClient() {
                     }}
                     onEventsChange={setChordEvents}
                     onSaveToDb={(events) => handleSaveSong(events)}
+                    rawChordText={rawChordText}
+                    onRawChordTextChange={(nextText, nextEvents, msg) => {
+                      setRawChordText(nextText);
+                      setChordEvents(nextEvents);
+                      setStatusMsg(msg);
+                    }}
                     onBackingBlobReplaced={async (newBlob, newWaveform) => {
                       const trimmedName = (backingName || `${title || "track"}.wav`).replace(
                         /\.[^/.]+$/,

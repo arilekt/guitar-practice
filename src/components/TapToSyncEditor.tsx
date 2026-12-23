@@ -54,6 +54,7 @@ import {
   type XmlChordChange,
 } from "@/lib/musicxml-parser";
 import { parseMidiFile } from "@/lib/audio/midi-parser";
+import { parseChordSheet } from "@/lib/chord-parser";
 import { BandScorePlayer } from "@/lib/audio/band-synth";
 import {
   chokeRingingGuitarStrings,
@@ -72,6 +73,8 @@ interface TapToSyncEditorProps {
   backingBlob: Blob | null;
   onEventsChange: (events: ChordEvent[]) => void;
   onSaveToDb: (events: ChordEvent[]) => Promise<void>;
+  rawChordText?: string;
+  onRawChordTextChange?: (nextRawText: string, nextEvents: ChordEvent[], msg: string) => void;
   onBackingBlobReplaced?: (newBlob: Blob, newWaveform: WaveformData) => Promise<void> | void;
   strumPattern?: StrumPatternId;
   sectionStrums?: Record<string, StrumPatternId>;
@@ -114,6 +117,8 @@ export function TapToSyncEditor({
   backingBlob,
   onEventsChange,
   onSaveToDb,
+  rawChordText = "",
+  onRawChordTextChange,
   onBackingBlobReplaced,
   strumPattern = "pop",
   sectionStrums = {},
@@ -173,6 +178,9 @@ export function TapToSyncEditor({
   const [showBottomLyricList, setShowBottomLyricList] = useState(false);
   const [midiMiniNotes, setMidiMiniNotes] = useState<BandScoreNote[]>([]);
   const [xmlRhythmChords, setXmlRhythmChords] = useState<XmlChordChange[]>([]);
+  const [inlineTextTool, setInlineTextTool] = useState<"none" | "edit-line" | "duplicate-section">("none");
+  const [inlineLineDraft, setInlineLineDraft] = useState("");
+  const [duplicateSourceKey, setDuplicateSourceKey] = useState<string>("current-line");
   const [mp3AudioEnabled, setMp3AudioEnabled] = useState(true);
   const [midiAudioEnabled, setMidiAudioEnabled] = useState(false);
   const [lyricOffsetMs, setLyricOffsetMs] = useState<number>(() => {
@@ -1480,7 +1488,174 @@ export function TapToSyncEditor({
       )}
 
       {/* 3-Track Aligned DAW Timeline (1. MP3 Wave, 2. Draggable Chords, 3. Lyrics) */}
-      <MultiTrackSyncTimeline
+      {(() => {
+    const rawLines = rawChordText ? rawChordText.split(/\r?\n/) : [];
+    const selectedLineIdx = chordEvents[cursorIndex]?.lineIndex ?? 0;
+
+    // Build list of available sections from rawChordText for one-click Duplicate Section
+    const availableRawSections = (() => {
+      const result: Array<{ key: string; label: string; startRawLine: number; endRawLine: number }> = [];
+      let cur: { key: string; label: string; startRawLine: number; endRawLine: number } | null = null;
+      for (let i = 0; i < rawLines.length; i++) {
+        const trimmed = rawLines[i].trim();
+        const secMatch = trimmed.match(/^\[([^\]]+)\]$/);
+        if (secMatch && !/^[A-G][#b]?/.test(secMatch[1])) {
+          if (cur) result.push(cur);
+          cur = {
+            key: `sec-${i}`,
+            label: secMatch[1].trim(),
+            startRawLine: i,
+            endRawLine: i,
+          };
+        } else if (cur && trimmed.length > 0) {
+          cur.endRawLine = i;
+        }
+      }
+      if (cur) result.push(cur);
+      return result;
+    })();
+
+    const openQuickEditForSelected = () => {
+      setInlineLineDraft(rawLines[selectedLineIdx] ?? "");
+      setInlineTextTool((prev) => (prev === "edit-line" ? "none" : "edit-line"));
+    };
+
+    const openDuplicatePanel = () => {
+      if (availableRawSections.length > 0 && duplicateSourceKey === "current-line") {
+        const chorus = availableRawSections.find((s) => /chorus|ฮุค/i.test(s.label));
+        setDuplicateSourceKey(chorus ? chorus.key : availableRawSections[0].key);
+      }
+      setInlineTextTool((prev) => (prev === "duplicate-section" ? "none" : "duplicate-section"));
+    };
+
+    /**
+     * Re-parses modified rawChordText while preserving 100% of existing timestamps for all untouched lines!
+     * `lineIndexMap(newLineIdx)` returns the old lineIndex (or null for newly inserted lines).
+     */
+    const rebuildPreservingTimestamps = (
+      nextRawText: string,
+      lineIndexMap: (newLineIdx: number) => number | null,
+      insertedAnchorMs: number
+    ): ChordEvent[] => {
+      const oldByLine = new Map<number, ChordEvent[]>();
+      for (const ev of chordEvents) {
+        const arr = oldByLine.get(ev.lineIndex) ?? [];
+        arr.push(ev);
+        oldByLine.set(ev.lineIndex, arr);
+      }
+      const reparsed = parseChordSheet(nextRawText, bpm);
+      const beatMs = 60000 / Math.max(40, bpm);
+      const stepMs = Math.round(beatMs * 2);
+
+      // Group newly parsed events by new lineIndex
+      const newByLine = new Map<number, ChordEvent[]>();
+      for (const ev of reparsed.chordEvents) {
+        const arr = newByLine.get(ev.lineIndex) ?? [];
+        arr.push(ev);
+        newByLine.set(ev.lineIndex, arr);
+      }
+
+      let insertCursorMs = Math.max(0, Math.round(insertedAnchorMs));
+      const finalEvents: ChordEvent[] = [];
+
+      for (const [newLineIdx, evs] of newByLine.entries()) {
+        const oldIdx = lineIndexMap(newLineIdx);
+        const oldEvs = oldIdx !== null ? oldByLine.get(oldIdx) : undefined;
+        if (oldEvs && oldEvs.length > 0) {
+          for (let i = 0; i < evs.length; i++) {
+            const matched = oldEvs[i];
+            const ts = matched
+              ? matched.timestampMs
+              : oldEvs[oldEvs.length - 1].timestampMs + (i - oldEvs.length + 1) * stepMs;
+            finalEvents.push({ ...evs[i], timestampMs: ts });
+          }
+        } else {
+          // Newly inserted line(s) — place cleanly starting at insertedAnchorMs
+          for (let i = 0; i < evs.length; i++) {
+            finalEvents.push({ ...evs[i], timestampMs: insertCursorMs });
+            insertCursorMs += stepMs;
+          }
+        }
+      }
+      return finalEvents;
+    };
+
+    const handleApplyInlineLineEdit = () => {
+      if (!onRawChordTextChange || rawLines.length === 0) return;
+      const nextLines = [...rawLines];
+      nextLines[selectedLineIdx] = inlineLineDraft;
+      const nextText = nextLines.join("\n");
+      const nextEvents = rebuildPreservingTimestamps(nextText, (idx) => idx, currentMs);
+      pushHistory(eventsRef.current);
+      onRawChordTextChange(
+        nextText,
+        nextEvents,
+        `อัปเดตบรรทัดที่ ${selectedLineIdx + 1} แล้ว (คงเวลาท่อนอื่นครบ)`
+      );
+      setInlineTextTool("none");
+    };
+
+    const handleDeleteSelectedLine = () => {
+      if (!onRawChordTextChange || rawLines.length <= 1) return;
+      const nextLines = rawLines.filter((_, i) => i !== selectedLineIdx);
+      const nextText = nextLines.join("\n");
+      const nextEvents = rebuildPreservingTimestamps(
+        nextText,
+        (newIdx) => (newIdx < selectedLineIdx ? newIdx : newIdx + 1),
+        currentMs
+      );
+      pushHistory(eventsRef.current);
+      onRawChordTextChange(
+        nextText,
+        nextEvents,
+        `ลบบรรทัดที่ ${selectedLineIdx + 1} แล้ว (คงเวลาท่อนอื่นครบ)`
+      );
+      setInlineTextTool("none");
+    };
+
+    const handleInsertDuplicateBlock = () => {
+      if (!onRawChordTextChange || rawLines.length === 0) return;
+      let blockLines: string[] = [];
+      let label = "ท่อนที่เลือก";
+      if (duplicateSourceKey === "current-line") {
+        blockLines = [rawLines[selectedLineIdx] ?? ""];
+      } else {
+        const sec = availableRawSections.find((s) => s.key === duplicateSourceKey);
+        if (!sec) return;
+        blockLines = rawLines.slice(sec.startRawLine, sec.endRawLine + 1);
+        label = `[${sec.label}]`;
+      }
+      if (blockLines.length === 0) return;
+
+      const insertAt = Math.min(rawLines.length, selectedLineIdx + 1);
+      const nextLines = [
+        ...rawLines.slice(0, insertAt),
+        ...blockLines,
+        ...rawLines.slice(insertAt),
+      ];
+      const insertedCount = blockLines.length;
+      const nextText = nextLines.join("\n");
+      const nextEvents = rebuildPreservingTimestamps(
+        nextText,
+        (newIdx) => {
+          if (newIdx < insertAt) return newIdx;
+          if (newIdx < insertAt + insertedCount) return null;
+          return newIdx - insertedCount;
+        },
+        currentMs
+      );
+      pushHistory(eventsRef.current);
+      onRawChordTextChange(
+        nextText,
+        nextEvents,
+        `แทรกซ้ำ ${label} ตรง ${formatMs(currentMs)} แล้ว (คงเวลาท่อนอื่นครบ)`
+      );
+      setInlineTextTool("none");
+    };
+
+    return (
+      <>
+        <MultiTrackSyncTimeline
         peaks={waveform?.peaks ?? null}
         durationMs={durationMs}
         currentMs={currentMs}
@@ -1522,6 +1697,8 @@ export function TapToSyncEditor({
             return next;
           });
         }}
+        onOpenDuplicateSection={onRawChordTextChange ? openDuplicatePanel : undefined}
+        onOpenQuickEditLyric={onRawChordTextChange ? openQuickEditForSelected : undefined}
         onDeleteWaveRange={
           backingBlob && onBackingBlobReplaced
             ? (startMs, endMs) => void handleDeleteWaveRange(startMs, endMs)
@@ -1582,6 +1759,93 @@ export function TapToSyncEditor({
             : undefined
         }
       />
+
+      {/* Inline Quick-Edit / Duplicate Section Panel (stays right in Edit Sync, no trip back to Step 1!) */}
+      {inlineTextTool === "duplicate-section" && onRawChordTextChange && (
+        <div className="rounded-xl border border-violet-400/40 bg-violet-500/[0.08] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-violet-200">+ แทรกซ้ำท่อน (แทน * / **):</span>
+            <select
+              value={duplicateSourceKey}
+              onChange={(e) => setDuplicateSourceKey(e.target.value)}
+              className="cursor-pointer rounded-lg border border-white/15 bg-[#0e1013] px-2.5 py-1.5 text-xs text-stone-100 focus:border-violet-400 focus:outline-none"
+            >
+              <option value="current-line">เฉพาะบรรทัดที่เลือกอยู่</option>
+              {availableRawSections.map((s) => (
+                <option key={s.key} value={s.key}>
+                  ทั้งท่อน [{s.label}] ({s.endRawLine - s.startRawLine + 1} บรรทัด)
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleInsertDuplicateBlock}
+              className="cursor-pointer rounded-lg bg-violet-500 px-3 py-1.5 font-semibold text-white hover:bg-violet-400 transition-colors"
+            >
+              แทรกตรงเส้นเหลือง ({formatMs(currentMs)})
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInlineTextTool("none")}
+            className="cursor-pointer rounded border border-white/15 px-2 py-1 text-[11px] text-zinc-300 hover:text-white"
+          >
+            ปิด
+          </button>
+        </div>
+      )}
+
+      {inlineTextTool === "edit-line" && onRawChordTextChange && (
+        <div className="rounded-xl border border-sky-400/40 bg-sky-500/[0.08] p-3 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-sky-200">
+              แก้เนื้อ/คอร์ดบรรทัดที่ {selectedLineIdx + 1} (คงเวลาท่อนอื่นไว้ครบ)
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleDeleteSelectedLine}
+                className="cursor-pointer rounded-lg border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+                title="ลบบรรทัดนี้ทิ้ง (เช่น บรรทัดที่เป็นเครื่องหมาย ซ้ำ * หรือ **)"
+              >
+                ลบบรรทัดนี้
+              </button>
+              <button
+                type="button"
+                onClick={() => setInlineTextTool("none")}
+                className="cursor-pointer rounded border border-white/15 px-2 py-1 text-[11px] text-zinc-300 hover:text-white"
+              >
+                ปิด
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={inlineLineDraft}
+              onChange={(e) => setInlineLineDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleApplyInlineLineEdit();
+                }
+              }}
+              placeholder="เช่น [A]ทำไมเธอต้องยิ้ม [E]ทุกทีที่เดินสวนกัน"
+              className="flex-1 min-w-[240px] rounded-lg border border-white/15 bg-[#0e1013] px-3 py-1.5 font-mono text-xs text-stone-100 focus:border-sky-400 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={handleApplyInlineLineEdit}
+              className="cursor-pointer rounded-lg bg-sky-500 px-3.5 py-1.5 font-semibold text-zinc-950 hover:bg-sky-400 transition-colors"
+            >
+              อัปเดตบรรทัดนี้
+            </button>
+          </div>
+        </div>
+      )}
+      </>
+    );
+  })()}
 
       {/* Tape-Deck Transport Bar + Seek Scrubber + Save (directly attached under Tracks 1–2–3) */}
       <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-3 space-y-2.5">

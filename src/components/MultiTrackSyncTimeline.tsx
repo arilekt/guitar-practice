@@ -39,6 +39,8 @@ interface MultiTrackSyncTimelineProps {
   onToggleMidiAudio?: () => void;
   chordAudioEnabled?: boolean;
   onToggleChordAudio?: () => void;
+  onOpenQuickEditLyric?: () => void;
+  onOpenDuplicateSection?: () => void;
   onAiDetectSectionPins?: (
     sections: SectionAnchorDescriptor[]
   ) => Promise<{ anchors: Record<string, number>; summary: string } | null>;
@@ -92,6 +94,13 @@ type ActiveDrag =
       minMs: number;
       maxMs: number;
       pxPerMs: number;
+    }
+  | {
+      kind: "resize-lyric";
+      startX: number;
+      baseEvents: ChordEvent[];
+      block: LyricBlock;
+      pxPerMs: number;
     };
 
 export function MultiTrackSyncTimeline({
@@ -124,6 +133,8 @@ export function MultiTrackSyncTimeline({
   onToggleMidiAudio,
   chordAudioEnabled = true,
   onToggleChordAudio,
+  onOpenQuickEditLyric,
+  onOpenDuplicateSection,
   onAiDetectSectionPins,
   aiPinning = false,
 }: MultiTrackSyncTimelineProps) {
@@ -696,6 +707,51 @@ export function MultiTrackSyncTimeline({
                 Math.max(0, active.anchorMs + deltaMs)
               )}`
         );
+      } else if (active.kind === "resize-lyric") {
+        const b = active.block;
+        const deltaRaw = dx / active.pxPerMs;
+        let targetEndMs = Math.max(b.startMs + 400, b.endMs + deltaRaw);
+
+        // Magnetic Snap-to-Playhead within 10px
+        const distPx = Math.abs((targetEndMs - currentMs) * active.pxPerMs);
+        let didSnap = false;
+        if (distPx <= 10 && currentMs > b.startMs + 400) {
+          targetEndMs = currentMs;
+          didSnap = true;
+        }
+        setSnappedToPlayhead(didSnap);
+
+        const oldSpan = Math.max(400, b.endMs - b.startMs);
+        const newSpan = Math.max(400, targetEndMs - b.startMs);
+        const ratio = newSpan / oldSpan;
+        const endDelta = newSpan - oldSpan;
+        const lastIdx = b.eventIndices[b.eventIndices.length - 1] ?? b.firstEventIndex;
+        const blockSet = new Set(b.eventIndices);
+
+        const updated = active.baseEvents.map((ev, idx) => {
+          if (blockSet.has(idx) && idx !== b.firstEventIndex) {
+            return {
+              ...ev,
+              timestampMs: Math.max(0, Math.round(b.startMs + (ev.timestampMs - b.startMs) * ratio)),
+            };
+          }
+          if (idx > lastIdx) {
+            return {
+              ...ev,
+              timestampMs: Math.max(0, Math.round(ev.timestampMs + endDelta)),
+            };
+          }
+          return ev;
+        });
+
+        onShiftAllLive(
+          updated,
+          didSnap
+            ? `ปรับความยาวท่อน “${b.text.slice(0, 16)}” จบตรง ${formatTenths(targetEndMs)}`
+            : `ยืด/หดท่อน “${b.text.slice(0, 16)}” → ${(newSpan / 1000).toFixed(1)}s (${Math.round(
+                ratio * 100
+              )}%)`
+        );
       } else if (active.kind === "stretch") {
         const deltaMs = dx / active.pxPerMs;
         const oldSpan = Math.max(1000, active.maxMs - active.minMs);
@@ -770,6 +826,64 @@ export function MultiTrackSyncTimeline({
       clickEventIndex: firstIndex,
       clickSeekMs: anchorMs,
       baseEvents: chordEvents.map((ev) => ({ ...ev })),
+      pxPerMs: widthPx / totalAxisMs,
+    };
+    setIsDragging(true);
+  };
+
+  const activeCursorBlock = useMemo(() => {
+    return (
+      lyricBlocks.find((b) => b.eventIndices.includes(cursorIndex)) ??
+      lyricBlocks.find((b) => b.eventIndices.includes(playingEventIndex)) ??
+      lyricBlocks[0] ??
+      null
+    );
+  }, [lyricBlocks, cursorIndex, playingEventIndex]);
+
+  const resizeLyricBlock = (block: LyricBlock, targetEndMs: number, label: string) => {
+    const clampedEnd = Math.max(block.startMs + 400, targetEndMs);
+    const oldSpan = Math.max(400, block.endMs - block.startMs);
+    const newSpan = Math.max(400, clampedEnd - block.startMs);
+    const ratio = newSpan / oldSpan;
+    const endDelta = newSpan - oldSpan;
+    const lastIdx = block.eventIndices[block.eventIndices.length - 1] ?? block.firstEventIndex;
+    const blockSet = new Set(block.eventIndices);
+
+    onBeginDragHistory();
+    const updated = chordEvents.map((ev, idx) => {
+      if (blockSet.has(idx) && idx !== block.firstEventIndex) {
+        return {
+          ...ev,
+          timestampMs: Math.max(
+            0,
+            Math.round(block.startMs + (ev.timestampMs - block.startMs) * ratio)
+          ),
+        };
+      }
+      if (idx > lastIdx) {
+        return {
+          ...ev,
+          timestampMs: Math.max(0, Math.round(ev.timestampMs + endDelta)),
+        };
+      }
+      return ev;
+    });
+    onShiftAllLive(updated, label);
+  };
+
+  const startResizeLyricDrag = (e: React.PointerEvent, block: LyricBlock) => {
+    e.stopPropagation();
+    const el = trackAreaRef.current;
+    if (!el || chordEvents.length === 0) return;
+    const widthPx = el.getBoundingClientRect().width;
+    if (widthPx <= 0) return;
+
+    onBeginDragHistory();
+    dragRef.current = {
+      kind: "resize-lyric",
+      startX: e.clientX,
+      baseEvents: chordEvents.map((ev) => ({ ...ev })),
+      block,
       pxPerMs: widthPx / totalAxisMs,
     };
     setIsDragging(true);
@@ -1450,6 +1564,83 @@ export function MultiTrackSyncTimeline({
                   </button>
                 )}
               </div>
+
+              {/* Shrink / Stretch Selected Lyric Block + Fit End to Playhead */}
+              {activeCursorBlock && (
+                <div className="flex items-center gap-0.5 border-l border-white/10 pl-1.5 font-mono">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const span = Math.max(400, activeCursorBlock.endMs - activeCursorBlock.startMs);
+                      resizeLyricBlock(
+                        activeCursorBlock,
+                        activeCursorBlock.startMs + span * 0.9,
+                        `หดท่อน “${activeCursorBlock.text.slice(0, 16)}” -10%`
+                      );
+                    }}
+                    className="cursor-pointer rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                    title="หดความยาวท่อนเนื้อเพลงที่เลือก -10% (ดันท่อนหลังเข้าตาม)"
+                  >
+                    หด -10%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const span = Math.max(400, activeCursorBlock.endMs - activeCursorBlock.startMs);
+                      resizeLyricBlock(
+                        activeCursorBlock,
+                        activeCursorBlock.startMs + span * 1.1,
+                        `ยืดท่อน “${activeCursorBlock.text.slice(0, 16)}” +10%`
+                      );
+                    }}
+                    className="cursor-pointer rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                    title="ยืดความยาวท่อนเนื้อเพลงที่เลือก +10% (ดันท่อนหลังออกตาม)"
+                  >
+                    ยืด +10%
+                  </button>
+                  <button
+                    type="button"
+                    disabled={currentMs <= activeCursorBlock.startMs + 400}
+                    onClick={() =>
+                      resizeLyricBlock(
+                        activeCursorBlock,
+                        currentMs,
+                        `ปรับท่อน “${activeCursorBlock.text.slice(0, 16)}” จบตรง ${formatTenths(currentMs)}`
+                      )
+                    }
+                    className="cursor-pointer rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                    title="ยืด/หดให้ท่อนที่เลือกจบตรงเส้นเหลืองปัจจุบัน แล้วเลื่อนท่อนถัดไปมาต่อทันที"
+                  >
+                    จบตรงเส้นเหลือง
+                  </button>
+                </div>
+              )}
+
+              {/* Quick Duplicate Section & Inline Lyric/Chord Edit (no need to go back to Step 1!) */}
+              {(onOpenDuplicateSection || onOpenQuickEditLyric) && (
+                <div className="flex items-center gap-1 border-l border-white/10 pl-1.5">
+                  {onOpenDuplicateSection && (
+                    <button
+                      type="button"
+                      onClick={onOpenDuplicateSection}
+                      className="cursor-pointer rounded border border-violet-400/50 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/25"
+                      title="แทรกซ้ำท่อน (เช่น Chorus / Pre-Chorus แทนเครื่องหมาย * **) ตรงตำแหน่งเส้นเหลืองโดยไม่ทับเวลาท่อนอื่น"
+                    >
+                      + แทรกซ้ำท่อน
+                    </button>
+                  )}
+                  {onOpenQuickEditLyric && (
+                    <button
+                      type="button"
+                      onClick={onOpenQuickEditLyric}
+                      className="cursor-pointer rounded border border-white/20 bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-stone-100 hover:bg-white/20"
+                      title="แก้ข้อความ/คอร์ด หรือลบบรรทัดที่เลือกในหน้านี้เลย โดยคงเวลาท่อนอื่นไว้ครบ"
+                    >
+                      แก้เนื้อ/คอร์ด
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {lyricBlocks.map((b) => {
@@ -1464,9 +1655,8 @@ export function MultiTrackSyncTimeline({
                 playingEventIndex >= 0 && b.eventIndices.includes(playingEventIndex);
               const isCursorBlock = b.eventIndices.includes(cursorIndex);
               return (
-                <button
+                <div
                   key={b.lineIndex}
-                  type="button"
                   onPointerDown={(e) =>
                     startMoveEventsDrag(
                       e,
@@ -1477,20 +1667,30 @@ export function MultiTrackSyncTimeline({
                     )
                   }
                   style={{ left: `${leftPct}%`, width: `${blockW}%` }}
-                  className={`cursor-grab active:cursor-grabbing absolute top-11 bottom-2 overflow-hidden rounded-lg border px-2.5 text-left text-sm truncate transition-colors ${
+                  className={`group cursor-grab active:cursor-grabbing absolute top-11 bottom-2 overflow-hidden rounded-lg border pl-2.5 pr-3.5 flex items-center text-left text-sm transition-colors ${
                     isActive
                       ? "z-20 border-sky-300 bg-sky-500/35 text-white font-semibold shadow-[0_0_12px_rgba(56,189,248,0.4)]"
                       : isCursorBlock
                       ? "z-10 border-amber-400 bg-amber-500/25 text-amber-100 font-medium"
                       : "border-sky-500/40 bg-sky-500/12 text-sky-100/90 hover:border-sky-300 hover:bg-sky-500/20"
                   }`}
-                  title={`ลากซ้าย-ขวาเพื่อขยับท่อนนี้ (${formatTenths(effectiveStartMs)}) — ${b.text}`}
+                  title={`ลากซ้าย-ขวาเพื่อขยับท่อนนี้ (${formatTenths(effectiveStartMs)}) · ลากขอบขวาเพื่อยืด/หด — ${b.text}`}
                 >
-                  <span className="mr-1.5 font-mono text-[11px] text-amber-300/90 tabular-nums">
-                    {formatTenths(effectiveStartMs)}
+                  <span className="truncate">
+                    <span className="mr-1.5 font-mono text-[11px] text-amber-300/90 tabular-nums">
+                      {formatTenths(effectiveStartMs)}
+                    </span>
+                    <span>{b.text}</span>
                   </span>
-                  <span>{b.text}</span>
-                </button>
+                  {/* Drag Right Edge Handle to Shrink/Stretch Block */}
+                  <div
+                    onPointerDown={(e) => startResizeLyricDrag(e, b)}
+                    title="ลากขอบขวาเพื่อยืด/หดความยาวท่อนนี้"
+                    className="cursor-ew-resize absolute right-0 top-0 bottom-0 w-2.5 bg-sky-300/20 hover:bg-amber-400/70 transition-colors flex items-center justify-center"
+                  >
+                    <span className="h-5 w-0.5 rounded-full bg-white/60" />
+                  </div>
+                </div>
               );
             })}
           </div>
