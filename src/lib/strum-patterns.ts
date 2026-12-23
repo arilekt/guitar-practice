@@ -92,6 +92,12 @@ export const STRUM_PATTERNS: Record<StrumPatternId, StrumPattern> = {
     description: "↓  •  ↓  ↑  •  ↓  ↓  ↑",
     steps: ["D", "-", "D", "U", "-", "D", "D", "U"],
   },
+  pop_chuck: {
+    id: "pop_chuck",
+    label: "Thai Pop-Rock ตบสาย (แพ้ทาง)",
+    description: "↓  •  ×  ↑  ↓  ↑  ↓  ↑",
+    steps: ["D", "-", "M", "U", "D", "U", "D", "U"],
+  },
 };
 
 export function getStrumPattern(id: string): StrumPattern {

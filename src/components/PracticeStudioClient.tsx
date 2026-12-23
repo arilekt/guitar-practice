@@ -41,7 +41,8 @@ import {
 } from "@/lib/strum-patterns";
 import { saveBackingTrack, updateSong } from "@/lib/local-db";
 import { autoAlignChordsFromBlob } from "@/lib/audio/chord-aligner";
-import { parseMusicXmlScore } from "@/lib/musicxml-parser";
+import { parseMusicXmlScore, type XmlTabTrack } from "@/lib/musicxml-parser";
+import { parseMidiFile } from "@/lib/audio/midi-parser";
 import { BandScorePlayer } from "@/lib/audio/band-synth";
 import type { TabEvent } from "@/types/studio";
 import { resolveSongMedia, updateCloudSong } from "@/lib/cloud-songs";
@@ -148,8 +149,38 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [vocalStemBlob, setVocalStemBlob] = useState<Blob | null>(null);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
   const [xmlSoloTabEvents, setXmlSoloTabEvents] = useState<TabEvent[] | null>(null);
+  const [xmlTabTracks, setXmlTabTracks] = useState<XmlTabTrack[]>([]);
+  const [selectedTabPartId, setSelectedTabPartId] = useState<string>("");
   const [hasBandScore, setHasBandScore] = useState(false);
+  const [bandSourceLabel, setBandSourceLabel] = useState<"MIDI" | "MusicXML" | "">("");
+  const [bandTracks, setBandTracks] = useState<
+    Array<{ trackId: string; name: string; role: string; noteCount: number }>
+  >([]);
+  const [mutedTracks, setMutedTracks] = useState<Record<string, boolean>>({});
+  const [soloTrackId, setSoloTrackId] = useState<string | null>(null);
+  // Start offset (ms) aligning MIDI/MusicXML score (which starts at 0ms) to MP3 intro silence
+  const [scoreOffsetMs, setScoreOffsetMs] = useState<number>(() => {
+    if (typeof window === "undefined") return 0;
+    const saved = window.localStorage.getItem(`guitar-studio-score-offset-${song.id}`);
+    const parsedNum = saved ? parseInt(saved, 10) : 0;
+    return Number.isFinite(parsedNum) ? parsedNum : 0;
+  });
+  const scoreOffsetMsRef = useRef(scoreOffsetMs);
+  scoreOffsetMsRef.current = scoreOffsetMs;
   const bandPlayerRef = useRef<BandScorePlayer | null>(null);
+
+  const updateScoreOffsetMs = useCallback(
+    (nextMs: number) => {
+      const rounded = Math.round(nextMs);
+      setScoreOffsetMs(rounded);
+      scoreOffsetMsRef.current = rounded;
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(`guitar-studio-score-offset-${song.id}`, String(rounded));
+      }
+      bandPlayerRef.current?.syncClock(currentMsRef.current - rounded);
+    },
+    [song.id]
+  );
 
   // A-B Loop
   const [loopStartMs, setLoopStartMs] = useState<number | null>(null);
@@ -195,13 +226,16 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     [song.rawChordText, song.bpm, song.chordEvents, syncedEventsOverride]
   );
 
-  const soloTabEvents = useMemo(
-    () =>
-      xmlSoloTabEvents && xmlSoloTabEvents.length > 0
-        ? xmlSoloTabEvents
-        : getSoloTrackForSong(song.title, song.bpm),
-    [xmlSoloTabEvents, song.title, song.bpm]
-  );
+  const soloTabEvents = useMemo(() => {
+    if (xmlTabTracks.length > 0) {
+      const picked =
+        xmlTabTracks.find((t) => t.partId === selectedTabPartId) ?? xmlTabTracks[0];
+      if (picked && picked.events.length > 0) return picked.events;
+    }
+    return xmlSoloTabEvents && xmlSoloTabEvents.length > 0
+      ? xmlSoloTabEvents
+      : getSoloTrackForSong(song.title, song.bpm);
+  }, [xmlTabTracks, selectedTabPartId, xmlSoloTabEvents, song.title, song.bpm]);
 
   const events = parsed.chordEvents;
   const msPerMeasure = (60000 / Math.max(40, song.bpm)) * 4;
@@ -337,11 +371,15 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       currentMsRef.current = ms;
 
       // 1. Update scrubber & continuous 60fps Solo TAB highway smoothly via DOM refs
+      const scoreMs = ms - scoreOffsetMsRef.current;
       if (scrubberRef.current) {
         scrubberRef.current.value = String(Math.round(ms));
       }
       if (tabTrackRef.current) {
-        tabTrackRef.current.style.transform = `translate3d(${(-ms * TAB_PX_PER_MS).toFixed(1)}px, 0, 0)`;
+        tabTrackRef.current.style.transform = `translate3d(${(-Math.max(0, scoreMs) * TAB_PX_PER_MS).toFixed(1)}px, 0, 0)`;
+      }
+      if (triggerAudio && hasBandScoreRef.current) {
+        bandPlayerRef.current?.syncClock(scoreMs);
       }
 
       // 2. Update displayed second only when integer second changes
@@ -362,15 +400,15 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         setActiveEventIdx(evIdx);
       }
 
-      // 3b. Track active Solo/TAB event index
+      // 3b. Track active Solo/TAB event index (aligned with scoreOffsetMs)
       if (soloTabEvents.length > 0) {
         let tIdx = -1;
         for (let i = 0; i < soloTabEvents.length; i++) {
-          if (ms >= soloTabEvents[i].timestampMs) tIdx = i;
+          if (scoreMs >= soloTabEvents[i].timestampMs) tIdx = i;
           else break;
         }
         // Expire solo event if more than 2.5s past its timestamp
-        if (tIdx >= 0 && ms - soloTabEvents[tIdx].timestampMs > 2500) {
+        if (tIdx >= 0 && scoreMs - soloTabEvents[tIdx].timestampMs > 2500) {
           tIdx = -1;
         }
         if (tIdx !== lastTabIdxRef.current) {
@@ -631,19 +669,77 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         await engine.loadVocalStemBlob(asset.vocalStemBlob);
       }
 
+      let loadedBandFromMidi = false;
+      if (asset?.midiBlob) {
+        try {
+          const midiBuf = await asset.midiBlob.arrayBuffer();
+          const midiScore = parseMidiFile(midiBuf);
+          if (!cancelled && midiScore.notes.length > 0) {
+            const bp = new BandScorePlayer();
+            bp.setNotes(midiScore.notes, true);
+            bandPlayerRef.current = bp;
+            loadedBandFromMidi = true;
+            setHasBandScore(true);
+            setBandSourceLabel("MIDI");
+            setBandTracks(
+              midiScore.tracks.map((t) => ({
+                trackId: t.trackId,
+                name: t.name,
+                role: t.role,
+                noteCount: t.noteCount,
+              }))
+            );
+            // Default mute vocals/other so backing sounds clean
+            const initMuted: Record<string, boolean> = {};
+            for (const t of midiScore.tracks) {
+              if (t.role === "vocals" || t.role === "other") initMuted[t.trackId] = true;
+            }
+            setMutedTracks(initMuted);
+            if (!backingBlob && midiScore.durationMs > 0) {
+              setDurationMs(midiScore.durationMs);
+            }
+          }
+        } catch {
+          // fall back to MusicXML below
+        }
+      }
+
       if (asset?.musicXmlBlob) {
         try {
           const xmlText = await asset.musicXmlBlob.text();
           const score = parseMusicXmlScore(xmlText);
           if (!cancelled) {
+            if (score.tabTracks.length > 0) {
+              setXmlTabTracks(score.tabTracks);
+              const defaultTrack =
+                score.tabTracks.find((t) => t.role === "rhythm") ?? score.tabTracks[0];
+              setSelectedTabPartId(defaultTrack.partId);
+            }
             if (score.soloTabEvents.length > 0) {
               setXmlSoloTabEvents(score.soloTabEvents);
             }
-            if (score.bandNotes.length > 0) {
+            if (!loadedBandFromMidi && score.bandNotes.length > 0) {
               const bp = new BandScorePlayer();
-              bp.setNotes(score.bandNotes);
+              bp.setNotes(score.bandNotes, false);
               bandPlayerRef.current = bp;
               setHasBandScore(true);
+              setBandSourceLabel("MusicXML");
+              const playableParts = score.parts.filter(
+                (p) =>
+                  p.noteCount > 0 &&
+                  (p.role === "lead" ||
+                    p.role === "rhythm" ||
+                    p.role === "bass" ||
+                    p.role === "drums")
+              );
+              setBandTracks(
+                playableParts.map((p) => ({
+                  trackId: p.id,
+                  name: p.name.replace(/\s*\(retranscribed\)\s*/gi, "").trim() || p.id,
+                  role: p.role,
+                  noteCount: p.noteCount,
+                }))
+              );
               if (!backingBlob && score.durationMs > 0) {
                 setDurationMs(score.durationMs);
               }
@@ -708,18 +804,54 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
   useEffect(() => () => stopVirtualClock(), [stopVirtualClock]);
 
-  // Sync full-band MusicXML AudioContext player with playback & mix mode
+  // Sync full-band MIDI/MusicXML AudioContext player with playback, mix mode & per-track Mixer
   useEffect(() => {
     const bp = bandPlayerRef.current;
     if (!bp || !hasBandScore) return;
     bp.setVolume(synthVolume);
     bp.setPlaybackRate(playbackRate);
+
+    if (bandTracks.length > 0) {
+      if (soloTrackId) {
+        bp.setEnabledTrackIds([soloTrackId]);
+      } else if (audioMixMode === "mix") {
+        // In Mix mode (MP3 + Guide), default to Guitar tracks only so Drums/Bass don't clash with MP3
+        const guitarTracks = bandTracks.filter(
+          (t) => (t.role === "rhythm" || t.role === "lead") && !mutedTracks[t.trackId]
+        );
+        const rhythmOnly = guitarTracks.filter((t) => t.role === "rhythm");
+        const chosen =
+          rhythmOnly.length > 0
+            ? rhythmOnly
+            : guitarTracks.length > 0
+            ? guitarTracks
+            : bandTracks.filter((t) => !mutedTracks[t.trackId]);
+        bp.setEnabledTrackIds(chosen.map((t) => t.trackId));
+      } else {
+        // In Guide-only mode, play all unmuted band tracks
+        bp.setEnabledTrackIds(
+          bandTracks.filter((t) => !mutedTracks[t.trackId]).map((t) => t.trackId)
+        );
+      }
+    }
+
     if (isPlaying && synthEnabled) {
-      void bp.play(currentMsRef.current, playbackRate);
+      void bp.play(currentMsRef.current - scoreOffsetMsRef.current, playbackRate);
     } else {
       bp.pause();
     }
-  }, [isPlaying, synthEnabled, hasBandScore, synthVolume, playbackRate]);
+  }, [
+    isPlaying,
+    synthEnabled,
+    audioMixMode,
+    hasBandScore,
+    synthVolume,
+    playbackRate,
+    bandTracks,
+    mutedTracks,
+    soloTrackId,
+    scoreOffsetMs,
+  ]);
 
   const handleSeekMs = useCallback(
     (ms: number) => {
@@ -730,7 +862,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       if (hasLocalBacking && engineRef.current) {
         engineRef.current.seekMs(clamped);
       }
-      bandPlayerRef.current?.syncClock(clamped);
+      bandPlayerRef.current?.syncClock(clamped - scoreOffsetMsRef.current);
       tickRef.current(clamped, false);
     },
     [hasLocalBacking, durationMs]
@@ -1147,6 +1279,28 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             <>
               {/* PRIMARY STAGE: Full-Width Horizontal Rosewood Fretboard + Compact Next Chord (Strum hidden on mobile) */}
               <section className="studio-surface rounded-2xl p-2 sm:p-3 space-y-2">
+          {xmlTabTracks.length > 1 &&
+            (trackMode === "solo" || (trackMode === "auto" && activeTabIdx >= 0)) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
+                <span className="text-zinc-400">แทร็ก TAB (MusicXML):</span>
+                <div className="flex flex-wrap items-center gap-1">
+                  {xmlTabTracks.map((t) => (
+                    <button
+                      key={t.partId}
+                      type="button"
+                      onClick={() => setSelectedTabPartId(t.partId)}
+                      className={`cursor-pointer rounded-md border px-2.5 py-1 font-medium transition-colors ${
+                        selectedTabPartId === t.partId
+                          ? "border-rose-400/70 bg-rose-500/20 text-rose-200 font-semibold"
+                          : "border-white/10 bg-[#14171d] text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      {t.label} ({t.events.length})
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           <HorizontalGuitarStage
             mode={
               trackMode === "solo" ||
@@ -1799,6 +1953,147 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                       )}
                     </div>
                   </div>
+
+                  {/* Per-Track Instrument Mixer (MIDI / MusicXML) */}
+                  {hasBandScore && bandTracks.length > 0 && (
+                    <div className="border-t border-white/[0.07] pt-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-stone-200">
+                          Mixer แยกแทร็ก ({bandSourceLabel})
+                          <span className="ml-1.5 text-[11px] font-normal text-zinc-400">
+                            {audioMixMode === "mix" && !soloTrackId
+                              ? "· โหมด Mix เปิดเฉพาะกีตาร์คลอ MP3 อัตโนมัติ"
+                              : "· กด Solo หรือ ปิดเสียงรายเครื่องดนตรีได้"}
+                          </span>
+                        </span>
+                        {soloTrackId && (
+                          <button
+                            type="button"
+                            onClick={() => setSoloTrackId(null)}
+                            className="cursor-pointer text-[11px] text-amber-300 hover:underline"
+                          >
+                            ยกเลิก Solo
+                          </button>
+                        )}
+                      </div>
+
+                      {/* MIDI/TAB Start Offset Sync vs MP3 */}
+                      {hasLocalBacking && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-2.5 py-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-amber-300">
+                              จุดเริ่ม MIDI/TAB เทียบ MP3:
+                            </span>
+                            <span className="rounded bg-[#0b0c0e] px-2 py-0.5 font-mono font-semibold text-stone-100 tabular-nums">
+                              {scoreOffsetMs >= 0 ? "+" : ""}
+                              {(scoreOffsetMs / 1000).toFixed(2)}s
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => updateScoreOffsetMs(currentMsRef.current)}
+                              className="cursor-pointer rounded border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-300 hover:bg-emerald-500/25"
+                              title="หยุด MP3 ตรงจังหวะแรกที่กีตาร์ขึ้น แล้วกดปุ่มนี้เพื่อตั้งจุดเริ่ม MIDI/TAB ให้ตรงกัน"
+                            >
+                              ตั้งเริ่มตรงนี้ ({formatTime(displaySec * 1000)})
+                            </button>
+                            {events.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => updateScoreOffsetMs(events[0].timestampMs)}
+                                className="cursor-pointer rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-medium text-sky-300 hover:bg-sky-500/25"
+                                title="ตั้งจุดเริ่ม MIDI/TAB ให้ตรงกับคอร์ดแรกของเนื้อเพลง"
+                              >
+                                ตรงคอร์ดแรก ({(events[0].timestampMs / 1000).toFixed(1)}s)
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 font-mono">
+                            {[
+                              { label: "-0.1s", delta: -100 },
+                              { label: "-25ms", delta: -25 },
+                              { label: "+25ms", delta: 25 },
+                              { label: "+0.1s", delta: 100 },
+                            ].map((b) => (
+                              <button
+                                key={b.label}
+                                type="button"
+                                onClick={() => updateScoreOffsetMs(scoreOffsetMs + b.delta)}
+                                className="cursor-pointer rounded border border-white/15 bg-[#14171d] px-1.5 py-0.5 text-[10px] text-stone-200 hover:border-amber-400/60 hover:text-amber-300"
+                              >
+                                {b.label}
+                              </button>
+                            ))}
+                            {scoreOffsetMs !== 0 && (
+                              <button
+                                type="button"
+                                onClick={() => updateScoreOffsetMs(0)}
+                                className="cursor-pointer rounded border border-white/10 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:text-white"
+                              >
+                                0
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 text-xs">
+                        {bandTracks.map((t) => {
+                          const isSolo = soloTrackId === t.trackId;
+                          const isMuted = Boolean(mutedTracks[t.trackId]);
+                          const isActive = soloTrackId ? isSolo : !isMuted;
+                          return (
+                            <div
+                              key={t.trackId}
+                              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                                isSolo
+                                  ? "border-sky-400/70 bg-sky-500/15 text-sky-100"
+                                  : isActive
+                                  ? "border-white/10 bg-[#0e1013] text-stone-200"
+                                  : "border-white/[0.05] bg-[#0b0c0e] text-zinc-500"
+                              }`}
+                            >
+                              <span className="truncate font-medium">{t.name}</span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSoloTrackId((prev) =>
+                                      prev === t.trackId ? null : t.trackId
+                                    )
+                                  }
+                                  className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition-colors ${
+                                    isSolo
+                                      ? "bg-sky-500 text-zinc-950"
+                                      : "bg-white/5 text-zinc-400 hover:text-white"
+                                  }`}
+                                  title="Solo เฉพาะแทร็กนี้"
+                                >
+                                  S
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSoloTrackId(null);
+                                    setMutedTracks((prev) => ({
+                                      ...prev,
+                                      [t.trackId]: !prev[t.trackId],
+                                    }));
+                                  }}
+                                  className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition-colors ${
+                                    isMuted
+                                      ? "bg-rose-500/30 text-rose-200"
+                                      : "bg-white/5 text-zinc-400 hover:text-white"
+                                  }`}
+                                  title={isMuted ? "เปิดเสียงแทร็กนี้" : "ปิดเสียงแทร็กนี้"}
+                                >
+                                  M
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </section>
               )}
 

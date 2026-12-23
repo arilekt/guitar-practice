@@ -17,6 +17,7 @@ export interface BandScoreNote {
   midi: number;
   velocity: number;
   role: ScorePartRole;
+  trackId?: string;
   isMuted?: boolean;
 }
 
@@ -32,6 +33,13 @@ export interface XmlLyricToken {
   syllabic: "single" | "begin" | "middle" | "end";
 }
 
+export interface XmlTabTrack {
+  partId: string;
+  label: string;
+  role: ScorePartRole;
+  events: TabEvent[];
+}
+
 export interface ParsedMusicXmlScore {
   bpm: number;
   durationMs: number;
@@ -39,6 +47,7 @@ export interface ParsedMusicXmlScore {
   parts: ScorePartInfo[];
   rhythmChords: XmlChordChange[];
   soloTabEvents: TabEvent[];
+  tabTracks: XmlTabTrack[];
   bandNotes: BandScoreNote[];
   lyrics: XmlLyricToken[];
 }
@@ -249,7 +258,7 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
   });
 
   const bandNotes: BandScoreNote[] = [];
-  const soloTabMap = new Map<number, TabNote[]>();
+  const tabMapsByPart = new Map<string, Map<number, TabNote[]>>();
   const rhythmMeasureBuckets = new Map<number, { startMs: number; pcs: number[]; bassMidi: number }>();
   const lyrics: XmlLyricToken[] = [];
 
@@ -278,6 +287,7 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
       info.role === "drums";
     const isRhythmSource = partId === rhythmPartId;
     const isLeadSource = partId === leadPartId;
+    const isGuitarPart = info.role === "lead" || info.role === "rhythm";
     const isVocalSource = info.role === "vocals";
 
     if (!includeInBand && !isRhythmSource && !isLeadSource && !isVocalSource) continue;
@@ -372,6 +382,7 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
             midi: drumMidi,
             velocity: 0.78,
             role: "drums",
+            trackId: partId,
           });
           continue;
         }
@@ -386,6 +397,7 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
             midi,
             velocity: info.role === "rhythm" ? 0.62 : info.role === "bass" ? 0.8 : 0.72,
             role: info.role,
+            trackId: partId,
             isMuted,
           });
         }
@@ -406,8 +418,8 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
           }
         }
 
-        // Collect Lead Guitar Solo TAB events
-        if (isLeadSource) {
+        // Collect Guitar TAB events for EVERY guitar track (Lead, Rhythm, etc.)
+        if (isGuitarPart) {
           const pos = parsePhysicalPosition(child);
           if (pos) {
             const tech: TabNote["technique"] = isMuted
@@ -422,16 +434,33 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
               ? "/"
               : undefined;
 
+            const rawType = child.querySelector("type")?.textContent?.trim();
+            const noteType: TabNote["noteType"] =
+              rawType === "whole" ||
+              rawType === "half" ||
+              rawType === "quarter" ||
+              rawType === "eighth" ||
+              rawType === "16th"
+                ? rawType
+                : undefined;
+
             const bucketKey = Math.round(timeMs / 20) * 20;
-            const list = soloTabMap.get(bucketKey) ?? [];
+            let partTabMap = tabMapsByPart.get(partId);
+            if (!partTabMap) {
+              partTabMap = new Map<number, TabNote[]>();
+              tabMapsByPart.set(partId, partTabMap);
+            }
+            const list = partTabMap.get(bucketKey) ?? [];
             if (!list.some((n) => n.stringIndex === pos.stringIndex && n.fret === pos.fret)) {
               list.push({
                 stringIndex: pos.stringIndex,
                 fret: pos.fret,
+                midi,
+                ...(noteType ? { noteType } : {}),
                 ...(tech ? { technique: tech } : {}),
               });
             }
-            soloTabMap.set(bucketKey, list);
+            partTabMap.set(bucketKey, list);
           }
         }
       }
@@ -459,15 +488,32 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
     }
   }
 
-  // 4) Build sorted Solo TabEvent[]
-  const soloTabEvents: TabEvent[] = Array.from(soloTabMap.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([ts, notes], idx) => ({
-      id: `xml-tab-${idx}`,
-      timestampMs: ts,
-      section: "Solo",
-      notes,
-    }));
+  // 4) Build sorted TabEvent[] for every guitar track
+  const tabTracks: XmlTabTrack[] = [];
+  for (const info of allInfos) {
+    const partMap = tabMapsByPart.get(info.id);
+    if (!partMap || partMap.size === 0) continue;
+    const cleanLabel = info.name.replace(/\s*\(retranscribed\)\s*/gi, "").trim() || info.id;
+    const evs: TabEvent[] = Array.from(partMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([ts, notes], idx) => ({
+        id: `xml-${info.id}-tab-${idx}`,
+        timestampMs: ts,
+        section: cleanLabel,
+        notes,
+      }));
+    tabTracks.push({
+      partId: info.id,
+      label: cleanLabel,
+      role: info.role,
+      events: evs,
+    });
+  }
+
+  const soloTabEvents: TabEvent[] =
+    tabTracks.find((t) => t.partId === leadPartId)?.events ??
+    tabTracks[0]?.events ??
+    [];
 
   bandNotes.sort((a, b) => a.timeMs - b.timeMs);
   lyrics.sort((a, b) => a.timeMs - b.timeMs);
@@ -479,6 +525,7 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
     parts: Array.from(partInfoMap.values()),
     rhythmChords,
     soloTabEvents,
+    tabTracks,
     bandNotes,
     lyrics,
   };
@@ -713,6 +760,7 @@ export function parseSongMetaFromFilename(filename: string): {
     .replace(/\s*\(\d+\)\s*$/, "")
     .replace(/-\d{2}-\d{2}-\d{4}$/, "")
     .replace(/【[^】]*】/g, "")
+    .replace(/「[^」]*」/g, "")
     .replace(/\(Tab Bass\)/gi, "")
     .replace(/\bby\s+nack\b/gi, "")
     .replace(/\s+/g, " ")

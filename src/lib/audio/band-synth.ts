@@ -14,6 +14,9 @@ export class BandScorePlayer {
   private isPlaying = false;
   private playbackRate = 1.0;
   private masterVolume = 0.85;
+  /** Optional allowlist of trackIds to play (null = all tracks except vocals/other) */
+  private enabledTrackIds: Set<string> | null = null;
+  private isPreBakedMidi = false;
 
   private ctx: AudioContext | null = null;
   private rhythmInst: Soundfont | null = null;
@@ -24,11 +27,17 @@ export class BandScorePlayer {
   private startAudioTime = 0;
   private startSongMs = 0;
   private nextNoteIdx = 0;
+  private lastMutedChuckMs = -999;
   private timerId: number | null = null;
 
-  setNotes(notes: BandScoreNote[]) {
+  setNotes(notes: BandScoreNote[], isPreBakedMidi = false) {
     this.notes = notes;
+    this.isPreBakedMidi = isPreBakedMidi;
     this.nextNoteIdx = 0;
+  }
+
+  setEnabledTrackIds(ids: string[] | null) {
+    this.enabledTrackIds = ids ? new Set(ids) : null;
   }
 
   setVolume(vol: number) {
@@ -151,6 +160,30 @@ export class BandScorePlayer {
     src.start(when);
   }
 
+  private scheduleMutedChuck(ctx: AudioContext, when: number, gainLevel: number) {
+    const vol = Math.max(0.02, Math.min(0.65, gainLevel * this.masterVolume * 0.55));
+    const dur = 0.055;
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.014));
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 1450;
+    bp.Q.value = 1.1;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(vol, when);
+    gain.gain.exponentialRampToValueAtTime(0.001, when + dur);
+    src.connect(bp);
+    bp.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(when);
+  }
+
   private tickScheduler = () => {
     if (!this.isPlaying || !this.ctx) return;
     const ctx = this.ctx;
@@ -161,6 +194,62 @@ export class BandScorePlayer {
     while (this.nextNoteIdx < this.notes.length) {
       const n = this.notes[this.nextNoteIdx];
       if (n.timeMs > horizonSongMs) break;
+
+      // Respect per-track Mixer mute/solo selection
+      if (this.enabledTrackIds && n.trackId && !this.enabledTrackIds.has(n.trackId)) {
+        this.nextNoteIdx++;
+        continue;
+      }
+      if (!this.enabledTrackIds && (n.role === "vocals" || n.role === "other")) {
+        this.nextNoteIdx++;
+        continue;
+      }
+
+      // Batch simultaneous Rhythm Guitar chord notes from MusicXML (MIDI already has baked micro-timing)
+      if (!this.isPreBakedMidi && n.role === "rhythm" && !n.isMuted) {
+        const chordBatch: BandScoreNote[] = [n];
+        let j = this.nextNoteIdx + 1;
+        while (
+          j < this.notes.length &&
+          this.notes[j].role === "rhythm" &&
+          !this.notes[j].isMuted &&
+          Math.abs(this.notes[j].timeMs - n.timeMs) <= 12
+        ) {
+          chordBatch.push(this.notes[j]);
+          j++;
+        }
+        this.nextNoteIdx = j;
+
+        const offsetSec = (n.timeMs - currentSongMs) / (1000 * this.playbackRate);
+        if (offsetSec < -0.05 || !this.rhythmInst) continue;
+        const baseWhen = Math.max(ctx.currentTime + 0.005, ctx.currentTime + offsetSec);
+        // Alternate downstroke (low->high) / upstroke (high->low) based on chord index parity
+        const isUpstroke = chordBatch.length <= 4 && Math.round(n.timeMs / 250) % 2 === 1;
+        chordBatch.sort((a, b) => (isUpstroke ? b.midi - a.midi : a.midi - b.midi));
+
+        const durSec = Math.max(0.08, Math.min(2.4, n.durationMs / (1000 * this.playbackRate)));
+        const rollSec = chordBatch.length >= 4 ? 0.011 : 0.008;
+
+        for (let s = 0; s < chordBatch.length; s++) {
+          const cn = chordBatch[s];
+          const taper = Math.max(0.75, 1 - s * 0.04);
+          const vel = Math.round(
+            Math.max(18, Math.min(118, cn.velocity * this.masterVolume * 108 * taper))
+          );
+          try {
+            this.rhythmInst.start({
+              note: cn.midi,
+              time: baseWhen + s * rollSec,
+              duration: durSec,
+              velocity: vel,
+            });
+          } catch {
+            // ignore
+          }
+        }
+        continue;
+      }
+
       this.nextNoteIdx++;
 
       const offsetSec = (n.timeMs - currentSongMs) / (1000 * this.playbackRate);
@@ -173,6 +262,14 @@ export class BandScorePlayer {
         continue;
       }
 
+      if (n.isMuted) {
+        if (Math.abs(n.timeMs - this.lastMutedChuckMs) >= 35) {
+          this.lastMutedChuckMs = n.timeMs;
+          this.scheduleMutedChuck(ctx, when, n.velocity);
+        }
+        continue;
+      }
+
       const inst =
         n.role === "bass"
           ? this.bassInst
@@ -182,13 +279,13 @@ export class BandScorePlayer {
       if (!inst) continue;
 
       const gain = Math.round(
-        Math.max(12, Math.min(120, n.velocity * this.masterVolume * (n.isMuted ? 35 : 100)))
+        Math.max(12, Math.min(120, n.velocity * this.masterVolume * 100))
       );
       try {
         inst.start({
           note: n.midi,
           time: when,
-          duration: n.isMuted ? 0.045 : durSec,
+          duration: durSec,
           velocity: gain,
         });
       } catch {
@@ -203,9 +300,10 @@ export class BandScorePlayer {
     if (!this.ctx) return;
 
     this.playbackRate = Math.max(0.25, Math.min(2, playbackRate));
-    this.startSongMs = Math.max(0, startMs);
+    // Allow negative startMs so MIDI waits cleanly for MP3 intro offset before Note #1 enters
+    this.startSongMs = startMs;
     this.startAudioTime = this.ctx.currentTime;
-    this.nextNoteIdx = this.findIndexForMs(this.startSongMs);
+    this.nextNoteIdx = this.findIndexForMs(Math.max(0, this.startSongMs));
     this.isPlaying = true;
 
     this.tickScheduler();
@@ -216,10 +314,10 @@ export class BandScorePlayer {
   syncClock(songMs: number) {
     if (!this.isPlaying || !this.ctx) return;
     const drift = Math.abs(songMs - this.getCurrentSongMs());
-    if (drift > 80) {
-      this.startSongMs = Math.max(0, songMs);
+    if (drift > 55) {
+      this.startSongMs = songMs;
       this.startAudioTime = this.ctx.currentTime;
-      this.nextNoteIdx = this.findIndexForMs(this.startSongMs);
+      this.nextNoteIdx = this.findIndexForMs(Math.max(0, songMs));
     }
   }
 

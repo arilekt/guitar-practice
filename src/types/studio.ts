@@ -2,6 +2,7 @@ export type MediaType = "local-audio" | "local-video" | "youtube" | "none";
 
 export type StrumPatternId =
   | "pop"
+  | "pop_chuck"
   | "island"
   | "ballad"
   | "folk"
@@ -27,6 +28,10 @@ export interface TabNote {
   stringIndex: number;
   fret: number;
   technique?: "h" | "p" | "/" | "\\" | "b" | "x";
+  /** Sounding MIDI pitch (e.g. 64 = E4) for Standard Sheet Music staff rendering */
+  midi?: number;
+  /** Optional MusicXML note type for sheet notehead/stem rendering */
+  noteType?: "whole" | "half" | "quarter" | "eighth" | "16th";
 }
 
 export interface TabEvent {

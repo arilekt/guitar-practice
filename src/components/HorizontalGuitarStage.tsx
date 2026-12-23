@@ -251,6 +251,38 @@ function MiniHorizontalChordDiagram({
   );
 }
 
+const STANDARD_OPEN_MIDI = [40, 45, 50, 55, 59, 64] as const;
+const PC_TO_DIATONIC: ReadonlyArray<{ step: number; sharp: boolean }> = [
+  { step: 0, sharp: false }, // C
+  { step: 0, sharp: true },  // C#
+  { step: 1, sharp: false }, // D
+  { step: 1, sharp: true },  // D#
+  { step: 2, sharp: false }, // E
+  { step: 3, sharp: false }, // F
+  { step: 3, sharp: true },  // F#
+  { step: 4, sharp: false }, // G
+  { step: 4, sharp: true },  // G#
+  { step: 5, sharp: false }, // A
+  { step: 5, sharp: true },  // A#
+  { step: 6, sharp: false }, // B
+];
+
+function midiToGuitarSheetPos(soundingMidi: number): {
+  diatonic: number;
+  yPx: number;
+  sharp: boolean;
+} {
+  // Guitar is notated 1 octave higher than sounding pitch (Treble Clef 8vb)
+  const written = soundingMidi + 12;
+  const octave = Math.floor(written / 12) - 1;
+  const pc = ((written % 12) + 12) % 12;
+  const info = PC_TO_DIATONIC[pc];
+  const diatonic = octave * 7 + info.step;
+  // Bottom staff line E4 = diatonic 30 @ y=80px; top staff line F5 = diatonic 38 @ y=32px (6px/step)
+  const yPx = Math.max(10, Math.min(132, 80 - (diatonic - 30) * 6));
+  return { diatonic, yPx, sharp: info.sharp };
+}
+
 export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
   mode,
   prevChord,
@@ -270,6 +302,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
   onSeekTabMs,
 }: HorizontalGuitarStageProps) {
   const [activeStringIdx, setActiveStringIdx] = useState<number | null>(null);
+  const [notationView, setNotationView] = useState<"tab" | "sheet">("tab");
 
   useEffect(() => {
     if (lastPluckedString === null) return;
@@ -386,33 +419,86 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
         </div>
       )}
 
-      {/* SOLO MODE: Smooth 60fps Continuous Scrolling TAB Staff (clean dark notation + bar lines) */}
+      {/* SOLO MODE: Smooth 60fps Continuous Scrolling TAB or Standard 5-Line Sheet Music */}
       {mode === "solo" && (
         <div className="rounded-xl border border-white/[0.08] bg-[#0b0d11] overflow-hidden">
-          <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#12141a] px-3.5 py-1.5 text-[11px] text-zinc-400">
-            <span>แถบ TAB ไหลต่อเนื่อง (ดีดเมื่อโน้ตชนเส้นแดง)</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#12141a] px-3.5 py-1.5 text-[11px] text-zinc-400">
+            <div className="flex items-center gap-2">
+              <span>
+                {notationView === "tab"
+                  ? "แถบ TAB ไหลต่อเนื่อง (ดีดเมื่อโน้ตชนเส้นแดง)"
+                  : "แถบโน้ต 5 เส้น (Guitar Treble 8vb · ดีดเมื่อโน้ตชนเส้นแดง)"}
+              </span>
+              <div className="flex items-center rounded-md border border-white/10 bg-[#0b0d11] p-0.5 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setNotationView("tab")}
+                  className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                    notationView === "tab"
+                      ? "bg-rose-500 text-white"
+                      : "text-zinc-400 hover:text-stone-200"
+                  }`}
+                >
+                  TAB
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNotationView("sheet")}
+                  className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                    notationView === "sheet"
+                      ? "bg-amber-500 text-zinc-950"
+                      : "text-zinc-400 hover:text-stone-200"
+                  }`}
+                >
+                  Sheet Note
+                </button>
+              </div>
+            </div>
             <span className="font-mono text-zinc-500">คลิกที่โน้ตเพื่อข้ามไปจุดนั้น</span>
           </div>
 
           <div className="relative h-[142px] select-none overflow-hidden">
-            {/* Fixed Left String Labels (e B G D A E) */}
-            <div className="absolute inset-y-0 left-0 z-20 flex w-9 flex-col justify-between bg-[#12141a]/95 border-r border-white/10 py-3.5 text-center font-mono text-xs font-bold">
-              {TAB_STRINGS.map((st) => (
-                <span key={st.label} style={{ color: st.color }}>
-                  {st.label}
-                </span>
-              ))}
-            </div>
+            {notationView === "tab" ? (
+              <>
+                {/* Fixed Left String Labels (e B G D A E) */}
+                <div className="absolute inset-y-0 left-0 z-20 flex w-9 flex-col justify-between bg-[#12141a]/95 border-r border-white/10 py-3.5 text-center font-mono text-xs font-bold">
+                  {TAB_STRINGS.map((st) => (
+                    <span key={st.label} style={{ color: st.color }}>
+                      {st.label}
+                    </span>
+                  ))}
+                </div>
 
-            {/* 6 Static Horizontal TAB Staff Lines */}
-            <div className="pointer-events-none absolute inset-y-0 left-9 right-0 flex flex-col justify-between py-[21px]">
-              {TAB_STRINGS.map((st) => (
-                <div
-                  key={st.label}
-                  className="h-px w-full bg-white/[0.15]"
-                />
-              ))}
-            </div>
+                {/* 6 Static Horizontal TAB Staff Lines */}
+                <div className="pointer-events-none absolute inset-y-0 left-9 right-0 flex flex-col justify-between py-[21px]">
+                  {TAB_STRINGS.map((st) => (
+                    <div
+                      key={st.label}
+                      className="h-px w-full bg-white/[0.15]"
+                    />
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Fixed Left Treble Clef (8vb) Column */}
+                <div className="absolute inset-y-0 left-0 z-20 flex w-10 flex-col items-center justify-start bg-[#12141a]/95 border-r border-white/10 pt-[22px] text-amber-300/90">
+                  <span className="text-[46px] leading-[48px] font-serif select-none">𝄞</span>
+                  <span className="-mt-1 font-mono text-[9px] font-bold text-amber-400/80">8vb</span>
+                </div>
+
+                {/* 5 Standard Sheet Music Staff Lines (F5=32px .. E4=80px) */}
+                <div className="pointer-events-none absolute inset-0 left-10">
+                  {[32, 44, 56, 68, 80].map((y) => (
+                    <div
+                      key={`staff-${y}`}
+                      style={{ top: `${y}px` }}
+                      className="absolute inset-x-0 h-px bg-white/[0.22]"
+                    />
+                  ))}
+                </div>
+              </>
+            )}
 
             {/* Fixed Vertical Crimson Playhead Beam */}
             <div
@@ -434,7 +520,9 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                 return (
                   <div
                     key={`bar-${bIdx}`}
-                    className="pointer-events-none absolute top-[21px] bottom-[21px] w-px bg-white/[0.18]"
+                    className={`pointer-events-none absolute w-px bg-white/[0.18] ${
+                      notationView === "tab" ? "top-[21px] bottom-[21px]" : "top-[32px] h-[48px]"
+                    }`}
                     style={{ left: `${barX}px` }}
                   >
                     <span className="absolute -top-4 left-1 font-mono text-[9px] text-zinc-500 tabular-nums">
@@ -444,8 +532,107 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                 );
               })}
 
-              {/* TAB Notes + Technique Badges */}
-              {allTabEvents.map((ev, evIdx) => {
+              {notationView === "sheet"
+                ? allTabEvents.map((ev) => {
+                    const x = TAB_PLAYHEAD_X + ev.timestampMs * TAB_PX_PER_MS;
+                    const isCurrent = activeTabEvent?.id === ev.id;
+                    const positions = ev.notes.map((n) => {
+                      const soundingMidi =
+                        n.midi ?? (STANDARD_OPEN_MIDI[n.stringIndex] ?? 40) + n.fret;
+                      return {
+                        n,
+                        ...midiToGuitarSheetPos(soundingMidi),
+                      };
+                    });
+                    const minY = Math.min(...positions.map((p) => p.yPx));
+                    const maxY = Math.max(...positions.map((p) => p.yPx));
+                    const primaryType = ev.notes[0]?.noteType ?? "eighth";
+                    const isHollow = primaryType === "whole" || primaryType === "half";
+                    const hasStem = primaryType !== "whole";
+                    const stemUp = (minY + maxY) / 2 >= 56;
+
+                    return (
+                      <React.Fragment key={`sheet-${ev.id}`}>
+                        {/* Shared Chord/Note Stem */}
+                        {hasStem && (
+                          <div
+                            className={`pointer-events-none absolute w-[1.5px] ${
+                              isCurrent ? "bg-rose-400" : "bg-stone-200/80"
+                            }`}
+                            style={{
+                              left: `${stemUp ? x + 4.5 : x - 5.5}px`,
+                              top: `${stemUp ? Math.max(6, minY - 26) : minY}px`,
+                              height: `${Math.max(24, maxY - minY + 26)}px`,
+                            }}
+                          />
+                        )}
+
+                        {positions.map(({ n, diatonic, yPx, sharp }, nIdx) => {
+                          const ledgerYs: number[] = [];
+                          if (diatonic <= 28) {
+                            for (let d = 28; d >= diatonic; d -= 2) {
+                              const ly = 80 - (d - 30) * 6;
+                              if (ly <= 134) ledgerYs.push(ly);
+                            }
+                          } else if (diatonic >= 40) {
+                            for (let d = 40; d <= diatonic; d += 2) {
+                              const ly = 80 - (d - 30) * 6;
+                              if (ly >= 8) ledgerYs.push(ly);
+                            }
+                          }
+
+                          return (
+                            <React.Fragment key={`sn-${ev.id}-${nIdx}`}>
+                              {ledgerYs.map((ly) => (
+                                <div
+                                  key={`lg-${ev.id}-${nIdx}-${ly}`}
+                                  style={{ left: `${x - 8}px`, top: `${ly}px` }}
+                                  className="pointer-events-none absolute h-px w-4 bg-white/35"
+                                />
+                              ))}
+                              {sharp && n.technique !== "x" && (
+                                <span
+                                  style={{ left: `${x - 13}px`, top: `${yPx - 8}px` }}
+                                  className={`pointer-events-none absolute font-serif text-[11px] font-bold ${
+                                    isCurrent ? "text-rose-300" : "text-amber-300/90"
+                                  }`}
+                                >
+                                  ♯
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onSeekTabMs?.(ev.timestampMs)}
+                                style={{ left: `${x}px`, top: `${yPx}px` }}
+                                className={`cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 flex items-center justify-center transition-transform ${
+                                  n.technique === "x"
+                                    ? `h-3 w-3 font-mono text-[11px] font-bold ${
+                                        isCurrent ? "text-rose-400 scale-125" : "text-amber-300/85"
+                                      }`
+                                    : isHollow
+                                    ? `h-[9px] w-[12px] rounded-full border-2 -rotate-12 ${
+                                        isCurrent
+                                          ? "z-10 scale-125 border-rose-400 bg-rose-500/30 shadow-[0_0_10px_rgba(244,63,94,0.9)]"
+                                          : "border-stone-100 bg-[#0b0d11]"
+                                      }`
+                                    : `h-[9px] w-[11px] rounded-full -rotate-12 ${
+                                        isCurrent
+                                          ? "z-10 scale-125 bg-rose-500 ring-2 ring-rose-300/80 shadow-[0_0_10px_rgba(244,63,94,0.9)]"
+                                          : "bg-stone-100 hover:bg-amber-300"
+                                      }`
+                                }`}
+                                title={`${ev.section} · สาย ${6 - n.stringIndex} เฟรต ${n.fret}`}
+                              >
+                                {n.technique === "x" ? "×" : ""}
+                              </button>
+                            </React.Fragment>
+                          );
+                        })}
+                      </React.Fragment>
+                    );
+                  })
+                : /* TAB Notes + Technique Badges */
+                  allTabEvents.map((ev, evIdx) => {
                 const x = TAB_PLAYHEAD_X + ev.timestampMs * TAB_PX_PER_MS;
                 const isCurrent = activeTabEvent?.id === ev.id;
                 const prevEv = evIdx > 0 ? allTabEvents[evIdx - 1] : null;
@@ -508,12 +695,18 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                             className={`cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 flex h-[22px] min-w-[22px] items-center justify-center rounded-full px-1 font-mono text-[12px] font-bold tabular-nums transition-transform ${
                               isCurrent
                                 ? "z-10 scale-125 bg-rose-500 text-white ring-2 ring-rose-300/80 shadow-[0_0_12px_rgba(244,63,94,0.9)]"
+                                : n.technique === "x"
+                                ? "bg-[#0b0d11]/95 text-amber-300/85 hover:scale-110 hover:text-amber-200"
                                 : "bg-[#0b0d11]/95 text-stone-100 hover:scale-110 hover:text-rose-300"
                             }`}
-                            title={`${ev.section} · สาย ${6 - n.stringIndex} เฟรต ${n.fret}`}
+                            title={
+                              n.technique === "x"
+                                ? `${ev.section} · สาย ${6 - n.stringIndex} อุดสาย (X)`
+                                : `${ev.section} · สาย ${6 - n.stringIndex} เฟรต ${n.fret}`
+                            }
                           >
-                            {n.fret}
-                            {techLabel && (
+                            {n.technique === "x" ? "X" : n.fret}
+                            {techLabel && n.technique !== "x" && (
                               <span
                                 className={`ml-0.5 text-[9px] font-semibold ${
                                   isCurrent ? "text-rose-100" : "text-rose-400"
