@@ -1084,10 +1084,7 @@ export function MultiTrackSyncTimeline({
             onClick={onDeleteWaveRange ? undefined : handleRulerOrWaveClick}
             className="relative h-[108px] cursor-crosshair border-b border-white/[0.08] bg-[#0d1016]"
           >
-            <div className="sticky left-2 top-1.5 z-20 inline-flex items-center gap-2 rounded bg-black/80 px-2 py-0.5 text-[11px]">
-              <span className="pointer-events-none font-mono font-semibold text-amber-300">
-                1 · Wave MP3 (Base · คลิกตั้งเวลา · ลากคลุม Delete เพื่อตัด)
-              </span>
+            <div className="sticky left-2 top-1.5 z-20 inline-flex items-center gap-2 rounded-lg border border-amber-500/30 bg-black/85 px-2 py-0.5 text-[11px]">
               {onToggleMp3Audio && (
                 <button
                   type="button"
@@ -1096,7 +1093,7 @@ export function MultiTrackSyncTimeline({
                     e.stopPropagation();
                     onToggleMp3Audio();
                   }}
-                  className={`cursor-pointer inline-flex items-center gap-1 rounded border px-2 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
+                  className={`cursor-pointer inline-flex w-[74px] justify-center items-center gap-1 rounded border px-1.5 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
                     mp3AudioEnabled
                       ? "border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
                       : "border-white/15 bg-[#161920] text-zinc-400 hover:text-white"
@@ -1104,9 +1101,12 @@ export function MultiTrackSyncTimeline({
                   title={mp3AudioEnabled ? "ปิดเสียง Wave MP3" : "เปิดเสียง Wave MP3"}
                 >
                   {mp3AudioEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
-                  {mp3AudioEnabled ? "เสียง: เปิด" : "เสียง: ปิด"}
+                  {mp3AudioEnabled ? "เปิดเสียง" : "ปิดเสียง"}
                 </button>
               )}
+              <span className="pointer-events-none font-mono font-semibold text-amber-300">
+                1 · Wave MP3 (Base · คลิกตั้งเวลา · ลากคลุม Delete เพื่อตัด)
+              </span>
             </div>
             <canvas ref={waveCanvasRef} className="h-full w-full block" />
             {waveSelection && waveSelection.endMs - waveSelection.startMs >= 150 && (
@@ -1152,14 +1152,11 @@ export function MultiTrackSyncTimeline({
                 onClick={(e) => e.stopPropagation()}
                 className="sticky left-2 top-1 z-20 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-violet-500/35 bg-[#121024]/95 px-2 py-0.5 text-[10px] shadow max-w-[calc(100vw-48px)]"
               >
-                <span className="font-mono font-bold text-violet-300">
-                  MIDI / TAB ({midiNotes.length})
-                </span>
                 {onToggleMidiAudio && (
                   <button
                     type="button"
                     onClick={onToggleMidiAudio}
-                    className={`cursor-pointer inline-flex items-center gap-1 rounded border px-2 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
+                    className={`cursor-pointer inline-flex w-[74px] justify-center items-center gap-1 rounded border px-1.5 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
                       midiAudioEnabled
                         ? "border-violet-400/70 bg-violet-500/30 text-violet-100 hover:bg-violet-500/40"
                         : "border-white/15 bg-[#161920] text-zinc-400 hover:text-white"
@@ -1167,9 +1164,12 @@ export function MultiTrackSyncTimeline({
                     title={midiAudioEnabled ? "ปิดเสียง MIDI" : "เปิดเสียง MIDI (เปิดพร้อม MP3 เพื่อเทียบจังหวะได้)"}
                   >
                     {midiAudioEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
-                    {midiAudioEnabled ? "เสียง: เปิด" : "เสียง: ปิด"}
+                    {midiAudioEnabled ? "เปิดเสียง" : "ปิดเสียง"}
                   </button>
                 )}
+                <span className="font-mono font-bold text-violet-300">
+                  MIDI / TAB ({midiNotes.length})
+                </span>
                 <span className="rounded bg-[#0b0c0e] px-1.5 py-0.5 font-mono font-semibold text-amber-300 tabular-nums">
                   {midiOffsetMs >= 0 ? "+" : ""}
                   {(midiOffsetMs / 1000).toFixed(2)}s
@@ -1228,14 +1228,11 @@ export function MultiTrackSyncTimeline({
               onPointerDown={(e) => e.stopPropagation()}
               className="sticky left-2 top-1.5 z-20 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-[#0a1612]/95 px-2 py-1 text-[11px] shadow-md max-w-[calc(100vw-48px)]"
             >
-              <span className="font-mono font-bold text-emerald-300">
-                2 · คอร์ด ({chordEvents.length})
-              </span>
               {onToggleChordAudio && (
                 <button
                   type="button"
                   onClick={onToggleChordAudio}
-                  className={`cursor-pointer inline-flex items-center gap-1 rounded border px-2 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
+                  className={`cursor-pointer inline-flex w-[74px] justify-center items-center gap-1 rounded border px-1.5 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
                     chordAudioEnabled
                       ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35"
                       : "border-white/15 bg-[#161920] text-zinc-400 hover:text-white"
@@ -1243,9 +1240,12 @@ export function MultiTrackSyncTimeline({
                   title={chordAudioEnabled ? "ปิดเสียงกีตาร์ไกด์ (คอร์ด)" : "เปิดเสียงกีตาร์ไกด์ (คอร์ด)"}
                 >
                   {chordAudioEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
-                  {chordAudioEnabled ? "เสียง: เปิด" : "เสียง: ปิด"}
+                  {chordAudioEnabled ? "เปิดเสียง" : "ปิดเสียง"}
                 </button>
               )}
+              <span className="font-mono font-bold text-emerald-300">
+                2 · คอร์ด ({chordEvents.length})
+              </span>
               <div className="flex items-center rounded border border-white/10 bg-[#0b0d12] p-0.5 text-[10px]">
                 {(
                   [
