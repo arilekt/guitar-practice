@@ -152,9 +152,16 @@ export function TapToSyncEditor({
   const [vocalCut, setVocalCut] = useState(0);
   const [lowCutHz, setLowCutHz] = useState(200);
 
-  // Shift tracking & undo stack (prevents stale double-click & allows instant undo)
+  // Shift tracking & full multi-part undo stack (events + MIDI offset + lyric offset + Wave blob)
   const [cumulativeShiftMs, setCumulativeShiftMs] = useState(0);
-  const [undoStack, setUndoStack] = useState<ChordEvent[][]>([]);
+  const [undoStack, setUndoStack] = useState<
+    Array<{
+      events: ChordEvent[];
+      midiOffsetMs: number;
+      lyricOffsetMs: number;
+      wave?: { blob: Blob; waveform: WaveformData | null };
+    }>
+  >([]);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [lastShiftMsg, setLastShiftMsg] = useState<string | null>(null);
@@ -183,9 +190,25 @@ export function TapToSyncEditor({
   });
   const midiPlayerRef = useRef<BandScorePlayer | null>(null);
 
+  const pushHistory = useCallback(
+    (snapshot: ChordEvent[], includeWave = false) => {
+      setUndoStack((prev) => [
+        ...prev.slice(-29),
+        {
+          events: snapshot.map((ev) => ({ ...ev })),
+          midiOffsetMs,
+          lyricOffsetMs,
+          ...(includeWave && backingBlob ? { wave: { blob: backingBlob, waveform } } : {}),
+        },
+      ]);
+    },
+    [midiOffsetMs, lyricOffsetMs, backingBlob, waveform]
+  );
+
   const handleMidiOffsetChange = useCallback(
-    (nextMs: number) => {
+    (nextMs: number, recordHistory = true) => {
       const rounded = Math.round(nextMs);
+      if (recordHistory) pushHistory(eventsRef.current);
       setMidiOffsetMs(rounded);
       if (typeof window !== "undefined") {
         window.localStorage.setItem(`guitar-studio-score-offset-${songId}`, String(rounded));
@@ -195,12 +218,13 @@ export function TapToSyncEditor({
         `ตั้งจุดเริ่ม MIDI/TAB เป็น ${rounded >= 0 ? "+" : ""}${(rounded / 1000).toFixed(2)}s (ใช้ค่านี้ในหน้าห้องซ้อมอัตโนมัติ)`
       );
     },
-    [songId, currentMs]
+    [songId, currentMs, pushHistory]
   );
 
   const handleLyricOffsetChange = useCallback(
-    (nextMs: number) => {
+    (nextMs: number, recordHistory = true) => {
       const rounded = Math.round(nextMs);
+      if (recordHistory) pushHistory(eventsRef.current);
       setLyricOffsetMs(rounded);
       if (typeof window !== "undefined") {
         window.localStorage.setItem(`guitar-studio-lyric-offset-${songId}`, String(rounded));
@@ -209,7 +233,7 @@ export function TapToSyncEditor({
         `ปรับ Offset เฉพาะเนื้อเพลงเป็น ${rounded >= 0 ? "+" : ""}${(rounded / 1000).toFixed(1)}s`
       );
     },
-    [songId]
+    [songId, pushHistory]
   );
 
   // Load MIDI or MusicXML from IndexedDB to pre-render the MIDI Mini-Track & allow MP3/MIDI audio switching
@@ -496,10 +520,6 @@ export function TapToSyncEditor({
     );
   }, [backingBlob, currentMs]);
 
-  const pushHistory = useCallback((snapshot: ChordEvent[]) => {
-    setUndoStack((prev) => [...prev.slice(-29), snapshot]);
-  }, []);
-
   const applyEventsUpdate = useCallback(
     (next: ChordEvent[]) => {
       eventsRef.current = next;
@@ -609,15 +629,29 @@ export function TapToSyncEditor({
     handleSnapEventToNow(cursorIndex, shiftFollowing ? "ripple" : "single");
   };
 
-  const handleUndoEdit = () => {
+  const handleUndoEdit = async () => {
     if (undoStack.length === 0) {
       setCursorIndex((prev) => Math.max(0, prev - 1));
       return;
     }
     const previous = undoStack[undoStack.length - 1];
     setUndoStack((prev) => prev.slice(0, -1));
-    applyEventsUpdate(previous);
-    setLastShiftMsg("ย้อนกลับค่าเวลาก่อนหน้าแล้ว");
+    applyEventsUpdate(previous.events);
+    setMidiOffsetMs(previous.midiOffsetMs);
+    setLyricOffsetMs(previous.lyricOffsetMs);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(`guitar-studio-score-offset-${songId}`, String(previous.midiOffsetMs));
+      window.localStorage.setItem(`guitar-studio-lyric-offset-${songId}`, String(previous.lyricOffsetMs));
+    }
+    midiPlayerRef.current?.syncClock(currentMs - previous.midiOffsetMs);
+
+    if (previous.wave && previous.wave.waveform) {
+      await onBackingBlobReplaced?.(previous.wave.blob, previous.wave.waveform);
+      setDurationMs(Math.round(previous.wave.waveform.durationSec * 1000));
+      setLastShiftMsg("ย้อนกลับ 1 ขั้น (คืน Wave MP3 + MIDI + คอร์ด + เนื้อเพลง) แล้ว");
+    } else {
+      setLastShiftMsg("ย้อนกลับ 1 ขั้นแล้ว");
+    }
   };
 
   const handleStop = () => {
@@ -840,7 +874,7 @@ export function TapToSyncEditor({
             durationMs || 240000
           );
           applyEventsUpdate(aligned);
-          handleLyricOffsetChange(0);
+          handleLyricOffsetChange(0, false);
           setLastShiftMsg(
             `Auto-Sync (Wave ↔ MIDI) เสร็จแล้ว: ล็อก MIDI/TAB ${offsetMs >= 0 ? "+" : ""}${(
               offsetMs / 1000
@@ -887,18 +921,31 @@ export function TapToSyncEditor({
     newWaveform: WaveformData,
     updatedEvents: ChordEvent[],
     msg: string,
-    seekToMs = 0
+    seekToMs = 0,
+    midiShiftDeltaMs = 0
   ) => {
     if (isPlaying) handleStop();
     if (backingBlob && !prevWaveBackupRef.current) {
       prevWaveBackupRef.current = { blob: backingBlob, waveform };
     }
-    pushHistory(eventsRef.current);
+    pushHistory(eventsRef.current, true);
     applyEventsUpdate(updatedEvents);
+    if (midiShiftDeltaMs !== 0) {
+      const nextMidiOffset = Math.round(midiOffsetMs - midiShiftDeltaMs);
+      setMidiOffsetMs(nextMidiOffset);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(`guitar-studio-score-offset-${songId}`, String(nextMidiOffset));
+      }
+      midiPlayerRef.current?.syncClock(seekToMs - nextMidiOffset);
+    }
     await onBackingBlobReplaced?.(newBlob, newWaveform);
     setDurationMs(Math.round(newWaveform.durationSec * 1000));
     setCurrentMs(seekToMs);
-    setLastShiftMsg(msg);
+    setLastShiftMsg(
+      midiShiftDeltaMs !== 0
+        ? `${msg} (เลื่อน MIDI + คอร์ด + เนื้อตามอัตโนมัติ)`
+        : msg
+    );
   };
 
   const handleTrimHeadToPlayhead = async () => {
@@ -916,7 +963,8 @@ export function TapToSyncEditor({
         res.waveform,
         shifted,
         `ตัดช่วงหัวออก ${(res.trimmedStartMs / 1000).toFixed(1)}s แล้ว (เหลือ ${formatMs(res.newDurationMs)})`,
-        0
+        0,
+        res.trimmedStartMs
       );
     } catch {
       setLastShiftMsg("ตัดช่วงหัวไม่สำเร็จ");
@@ -971,7 +1019,8 @@ export function TapToSyncEditor({
         res.waveform,
         shifted,
         `ตัดช่วงเงียบหัว -${(res.trimmedStartMs / 1000).toFixed(1)}s / ท้าย -${(res.trimmedEndMs / 1000).toFixed(1)}s แล้ว`,
-        0
+        0,
+        res.trimmedStartMs
       );
     } catch {
       setLastShiftMsg("ตัดช่วงเงียบไม่สำเร็จ");
@@ -1006,12 +1055,17 @@ export function TapToSyncEditor({
         return { ...ev, timestampMs: res.cutStartMs };
       });
       setCutMarkAMs(null);
+      const midiDelta =
+        res.cutStartMs < midiOffsetMs
+          ? Math.min(res.cutDurationMs, midiOffsetMs - res.cutStartMs)
+          : 0;
       await applyTrimmedWave(
         res.blob,
         res.waveform,
         updated,
         `ตัดช่วงกลางออก ${(res.cutDurationMs / 1000).toFixed(1)}s แล้ว (เหลือ ${formatMs(res.newDurationMs)})`,
-        Math.max(0, res.cutStartMs - 1000)
+        Math.max(0, res.cutStartMs - 1000),
+        midiDelta
       );
     } catch {
       setLastShiftMsg("ตัดช่วงกลางไม่สำเร็จ");
@@ -1044,7 +1098,8 @@ export function TapToSyncEditor({
           res.waveform,
           shifted,
           `ตัดช่วงหัวออก ${(res.trimmedStartMs / 1000).toFixed(1)}s แล้ว (เหลือ ${formatMs(res.newDurationMs)})`,
-          0
+          0,
+          res.trimmedStartMs
         );
       } else if (durationMs - eMs <= 150) {
         // Cut tail [sMs .. end]
@@ -1058,7 +1113,8 @@ export function TapToSyncEditor({
           res.waveform,
           clamped,
           `ตัดช่วงท้ายออก ${(res.trimmedEndMs / 1000).toFixed(1)}s แล้ว (เหลือ ${formatMs(res.newDurationMs)})`,
-          Math.max(0, res.newDurationMs - 2000)
+          Math.max(0, res.newDurationMs - 2000),
+          0
         );
       } else {
         // Cut middle [sMs .. eMs]
@@ -1070,12 +1126,17 @@ export function TapToSyncEditor({
           }
           return { ...ev, timestampMs: res.cutStartMs };
         });
+        const midiDelta =
+          res.cutStartMs < midiOffsetMs
+            ? Math.min(res.cutDurationMs, midiOffsetMs - res.cutStartMs)
+            : 0;
         await applyTrimmedWave(
           res.blob,
           res.waveform,
           updated,
           `ตัดช่วง ${formatMs(sMs)}–${formatMs(eMs)} ออก ${(res.cutDurationMs / 1000).toFixed(1)}s แล้ว (เหลือ ${formatMs(res.newDurationMs)})`,
-          Math.max(0, res.cutStartMs - 1000)
+          Math.max(0, res.cutStartMs - 1000),
+          midiDelta
         );
       }
     } catch {
