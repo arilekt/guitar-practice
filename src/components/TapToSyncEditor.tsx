@@ -56,6 +56,7 @@ import {
 import { parseMidiFile } from "@/lib/audio/midi-parser";
 import { BandScorePlayer } from "@/lib/audio/band-synth";
 import {
+  chokeRingingGuitarStrings,
   preloadGuitarSamples,
   strumChord,
   unlockAudioContext,
@@ -322,7 +323,11 @@ export function TapToSyncEditor({
 
   // Trigger Guitar Guide strum right when playback crosses each chord timestamp
   useEffect(() => {
-    if (!isPlaying || !guideEnabled || !playingEvent) return;
+    if (!guideEnabled) {
+      chokeRingingGuitarStrings();
+      return;
+    }
+    if (!isPlaying || !playingEvent) return;
     if (lastStrummedEventIdRef.current === playingEvent.id) return;
     lastStrummedEventIdRef.current = playingEvent.id;
 
@@ -1408,7 +1413,7 @@ export function TapToSyncEditor({
         onSelectEvent={(idx) => {
           setCursorIndex(idx);
           const ev = chordEvents[idx];
-          if (ev) previewChordSound(ev.chord);
+          if (ev && guideEnabled) previewChordSound(ev.chord);
         }}
         onBeginDragHistory={() => pushHistory(eventsRef.current)}
         onShiftAllLive={(updated, msg) => {
@@ -1645,138 +1650,165 @@ export function TapToSyncEditor({
           </span>
         </div>
 
-        {/* Prominent Tap-to-Sync Pad right next to Play bar (no scrolling needed!) */}
-        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.06]">
-          <button
-            type="button"
-            onClick={() => setCursorIndex((c) => Math.max(0, c - 1))}
-            disabled={cursorIndex <= 0}
-            className="cursor-pointer rounded-xl border border-white/10 bg-[#181b21] px-3 py-2.5 font-mono text-xs text-zinc-300 hover:border-white/25 hover:text-white disabled:opacity-35 transition-colors"
-            title="ย้อนตัวชี้กลับไปคอร์ดก่อนหน้า 1 คอร์ด"
-          >
-            ← ย้อน 1 คอร์ด
-          </button>
-          <button
-            type="button"
-            onClick={handleStampChord}
-            disabled={!selectedEvent}
-            className="cursor-pointer flex-1 min-w-[240px] flex items-center justify-center gap-3 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-2 text-left transition-all active:scale-[0.99] hover:bg-amber-500/25 disabled:opacity-40"
-          >
-            <Hand className="h-5 w-5 text-amber-400 shrink-0" />
-            <div className="min-w-0 flex-1">
-              <div className="text-[11px] text-amber-200/80 font-mono tabular-nums">
-                เคาะ Tap / กด Spacebar ({Math.min(cursorIndex + 1, chordEvents.length)} /{" "}
-                {chordEvents.length})
-              </div>
-              <div className="truncate text-sm font-bold text-amber-300">
-                {selectedEvent ? (
-                  <>
-                    <span className="font-mono text-base">{selectedEvent.chord}</span>
-                    {selectedSnippet && (
-                      <span className="ml-2 font-sans font-normal text-stone-100">
-                        “{selectedSnippet}”
-                      </span>
-                    )}
-                    {nextEvent && (
-                      <span className="ml-2 font-mono text-xs font-normal text-zinc-400">
-                        → {nextEvent.chord}
-                      </span>
-                    )}
-                  </>
-                ) : (
-                  "ประทับเวลาครบทุกคอร์ดแล้ว"
-                )}
-              </div>
-            </div>
-          </button>
-          {selectedEvent && (
-            <button
-              type="button"
-              onClick={() => handleSnapCursorToNow(true)}
-              className="cursor-pointer inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
-              title="ดึงคอร์ดที่เลือกมาลงตรงเส้นเหลืองปัจจุบัน พร้อมเลื่อนคอร์ดท่อนหลังตาม"
-            >
-              <Crosshair className="h-4 w-4 shrink-0" />
-              <span>
-                ดึง #{cursorIndex + 1} ({selectedEvent.chord}) ลงเส้นเหลือง + เลื่อนหลังตาม
+        {/* Compact Unified Audio Mix & Phase Cut Row (moved up to replace Tap pad) */}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-2 border-t border-white/[0.06] text-xs">
+          <label className="flex items-center gap-1.5">
+            {guideEnabled ? (
+              <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5 text-zinc-500" />
+            )}
+            <span className="text-zinc-400">คอร์ด</span>
+            <input
+              type="range"
+              min={0}
+              max={1.3}
+              step={0.05}
+              value={guideVolume}
+              disabled={!guideEnabled}
+              onChange={(e) => setGuideVolume(parseFloat(e.target.value))}
+              className="studio-range w-20 disabled:opacity-40"
+            />
+            <span className="font-mono text-emerald-400 w-9 tabular-nums">
+              {Math.round(guideVolume * 100)}%
+            </span>
+          </label>
+
+          {midiMiniNotes.length > 0 && (
+            <label className="flex items-center gap-1.5">
+              {midiAudioEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-violet-400" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 text-zinc-500" />
+              )}
+              <span className="text-zinc-400">MIDI</span>
+              <input
+                type="range"
+                min={0}
+                max={2.5}
+                step={0.1}
+                value={midiVolume}
+                disabled={!midiAudioEnabled}
+                onChange={(e) => setMidiVolume(parseFloat(e.target.value))}
+                className="studio-range w-20 disabled:opacity-40"
+              />
+              <span className="font-mono text-violet-300 w-10 tabular-nums">
+                {Math.round(midiVolume * 100)}%
               </span>
-            </button>
+            </label>
+          )}
+
+          {backingBlob && (
+            <label className="flex items-center gap-1.5">
+              {mp3AudioEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-amber-400" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 text-zinc-500" />
+              )}
+              <span className="text-zinc-400">MP3</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={backingVolume}
+                disabled={!mp3AudioEnabled}
+                onChange={(e) => setBackingVolume(parseFloat(e.target.value))}
+                className="studio-range w-20 disabled:opacity-40"
+              />
+              <span className="font-mono text-amber-400 w-9 tabular-nums">
+                {Math.round(backingVolume * 100)}%
+              </span>
+            </label>
+          )}
+
+          {backingBlob && (
+            <label className="flex items-center gap-1.5 pl-3 border-l border-white/10">
+              <Sliders className="h-3.5 w-3.5 text-zinc-400" />
+              <span className="text-zinc-400">ตัดเสียงร้อง</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={vocalCut}
+                onChange={(e) => setVocalCut(parseFloat(e.target.value))}
+                className="studio-range w-16"
+              />
+              <span className="font-mono text-stone-300 w-8 tabular-nums">
+                {Math.round(vocalCut * 100)}%
+              </span>
+            </label>
           )}
         </div>
       </div>
 
-      {/* Compact Guide & Backing Volume Sliders */}
-      <div className="flex flex-wrap items-center gap-4 rounded-xl border border-white/[0.07] bg-[#0e1013] px-3.5 py-2 text-xs">
-        <label className="flex items-center gap-2">
-          {guideEnabled ? (
-            <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
-          ) : (
-            <VolumeX className="h-3.5 w-3.5 text-zinc-500" />
+      {/* LIVE KARAOKE PREVIEW (updates live like Practice Studio so you can verify sync visually) */}
+      <div className="rounded-2xl border border-white/[0.08] bg-[#0b0d12] px-4 sm:px-6 py-4 space-y-2.5">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="font-mono font-semibold text-amber-300">
+            Preview เนื้อเพลง + คอร์ดสด {currentSectionLabel ? `· [${currentSectionLabel}]` : ""}
+          </span>
+          <span className="font-mono text-zinc-500 tabular-nums">
+            {playingEvent ? `กำลังเล่น: ${playingEvent.chord} @ ${formatMs(playingEvent.timestampMs)}` : "รอเข้าคอร์ดแรก"}
+          </span>
+        </div>
+
+        <div className="flex flex-col items-center justify-center min-h-[112px] space-y-3 py-1">
+          {currentLyricLine && (
+            <div className="flex flex-wrap items-end justify-center gap-x-2 gap-y-2 text-center">
+              {currentLyricLine.segments.map((seg) => {
+                const evIdx = seg.eventId ? eventIndexById.get(seg.eventId) ?? -1 : -1;
+                const isNowSeg = evIdx >= 0 && evIdx === playingEventIndex;
+                return (
+                  <span key={`prev-cur-${seg.segmentIndex}`} className="inline-flex flex-col items-start">
+                    {seg.chord && (
+                      <span
+                        className={`mb-1 rounded-md font-mono font-bold px-2 py-0.5 transition-colors ${
+                          isNowSeg
+                            ? "bg-amber-400 text-zinc-950 text-base sm:text-lg shadow-[0_0_12px_rgba(251,191,36,0.6)]"
+                            : "bg-[#232730] text-amber-300 text-xs sm:text-sm"
+                        }`}
+                      >
+                        {seg.chord}
+                      </span>
+                    )}
+                    <span
+                      className={`text-xl sm:text-3xl font-bold tracking-tight whitespace-pre-wrap ${
+                        isNowSeg ? "text-amber-300" : "text-stone-100"
+                      }`}
+                    >
+                      {seg.lyric || " "}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
           )}
-          <span className="text-zinc-400">เสียงกีต้าร์ไกด์</span>
-          <input
-            type="range"
-            min={0}
-            max={1.3}
-            step={0.05}
-            value={guideVolume}
-            disabled={!guideEnabled}
-            onChange={(e) => setGuideVolume(parseFloat(e.target.value))}
-            className="studio-range w-24 disabled:opacity-40"
-          />
-          <span className="font-mono text-emerald-400 w-9 tabular-nums">
-            {Math.round(guideVolume * 100)}%
-          </span>
-        </label>
 
-        {midiMiniNotes.length > 0 && (
-          <label className="flex items-center gap-2">
-            {midiAudioEnabled ? (
-              <Volume2 className="h-3.5 w-3.5 text-violet-400" />
-            ) : (
-              <VolumeX className="h-3.5 w-3.5 text-zinc-500" />
-            )}
-            <span className="text-zinc-400">เสียง MIDI</span>
-            <input
-              type="range"
-              min={0}
-              max={2.2}
-              step={0.1}
-              value={midiVolume}
-              disabled={!midiAudioEnabled}
-              onChange={(e) => setMidiVolume(parseFloat(e.target.value))}
-              className="studio-range w-24 disabled:opacity-40"
-            />
-            <span className="font-mono text-violet-300 w-10 tabular-nums">
-              {Math.round(midiVolume * 100)}%
-            </span>
-          </label>
-        )}
+          {currentLyricLine?.subLyric && (
+            <div className="text-sm sm:text-lg font-medium text-sky-300 text-center">
+              {currentLyricLine.subLyric}
+            </div>
+          )}
 
-        {backingBlob && (
-          <label className="flex items-center gap-2">
-            <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-            <span className="text-zinc-400">เสียงเพลง MP3</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={backingVolume}
-              onChange={(e) => setBackingVolume(parseFloat(e.target.value))}
-              className="studio-range w-24"
-            />
-            <span className="font-mono text-amber-400 w-9 tabular-nums">
-              {Math.round(backingVolume * 100)}%
-            </span>
-          </label>
-        )}
-
-        {lastShiftMsg && (
-          <span className="ml-auto text-xs font-medium text-amber-300">
-            {lastShiftMsg}
-          </span>
-        )}
+          {nextLyricLine && (
+            <div className="flex flex-wrap items-end justify-center gap-x-2 gap-y-1 opacity-55 text-center">
+              {nextLyricLine.segments.map((seg) => (
+                <span key={`prev-next-${seg.segmentIndex}`} className="inline-flex flex-col items-start">
+                  {seg.chord && (
+                    <span className="font-mono text-xs text-zinc-400 px-1">
+                      {seg.chord}
+                    </span>
+                  )}
+                  <span className="text-sm sm:text-lg text-zinc-300 whitespace-pre-wrap">
+                    {seg.lyric || " "}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Collapsible Full Lyric List (secondary — all primary sync controls live in Tracks 1–2–3 above) */}
@@ -1966,46 +1998,6 @@ export function TapToSyncEditor({
         </div>
         )}
       </div>
-
-      {/* Real-time AudioWorklet Phase Cancellation preview */}
-      {backingBlob && (
-        <div className="flex flex-wrap items-center gap-4 rounded-xl border border-white/[0.07] bg-[#0e1013] px-3.5 py-2.5 text-xs">
-          <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
-            <Sliders className="h-3.5 w-3.5 text-amber-400" />
-            <span>ตัดเสียงร้อง (Phase Cut)</span>
-          </div>
-          <label className="flex items-center gap-2">
-            <span className="text-zinc-400">ระดับ</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={vocalCut}
-              onChange={(e) => setVocalCut(parseFloat(e.target.value))}
-              className="studio-range w-28"
-            />
-            <span className="font-mono text-amber-400 w-9 tabular-nums">
-              {Math.round(vocalCut * 100)}%
-            </span>
-          </label>
-          <label className="flex items-center gap-2">
-            <span className="text-zinc-400">เก็บย่านเบส</span>
-            <input
-              type="range"
-              min={80}
-              max={450}
-              step={10}
-              value={lowCutHz}
-              onChange={(e) => setLowCutHz(parseInt(e.target.value, 10))}
-              className="studio-range w-24"
-            />
-            <span className="font-mono text-zinc-300 w-14 tabular-nums">
-              {lowCutHz} Hz
-            </span>
-          </label>
-        </div>
-      )}
     </div>
   );
 }

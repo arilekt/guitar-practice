@@ -19,6 +19,7 @@ export class BandScorePlayer {
   private isPreBakedMidi = false;
 
   private ctx: AudioContext | null = null;
+  private bandGain: GainNode | null = null;
   private rhythmInst: Soundfont | null = null;
   private leadInst: Soundfont | null = null;
   private bassInst: Soundfont | null = null;
@@ -41,7 +42,10 @@ export class BandScorePlayer {
   }
 
   setVolume(vol: number) {
-    this.masterVolume = Math.max(0, Math.min(2.2, vol));
+    this.masterVolume = Math.max(0, Math.min(2.5, vol));
+    if (this.bandGain && this.ctx) {
+      this.bandGain.gain.setTargetAtTime(this.masterVolume * 1.9, this.ctx.currentTime, 0.02);
+    }
   }
 
   setPlaybackRate(rate: number) {
@@ -64,17 +68,23 @@ export class BandScorePlayer {
   private async ensureInstruments(): Promise<void> {
     const ctx = await unlockAudioContext();
     this.ctx = ctx;
+    if (!this.bandGain) {
+      this.bandGain = ctx.createGain();
+      this.bandGain.gain.value = this.masterVolume * 1.9;
+      this.bandGain.connect(ctx.destination);
+    }
     if (this.rhythmInst && this.leadInst && this.bassInst) return;
     if (this.loadingPromise) {
       await this.loadingPromise;
       return;
     }
 
+    const dest = this.bandGain;
     this.loadingPromise = (async () => {
       const [rhythm, lead, bass] = await Promise.all([
-        new Soundfont(ctx, { instrument: "acoustic_guitar_steel", kit: "FluidR3_GM" }).load,
-        new Soundfont(ctx, { instrument: "overdriven_guitar", kit: "FluidR3_GM" }).load,
-        new Soundfont(ctx, { instrument: "electric_bass_finger", kit: "FluidR3_GM" }).load,
+        new Soundfont(ctx, { instrument: "acoustic_guitar_steel", kit: "FluidR3_GM", destination: dest }).load,
+        new Soundfont(ctx, { instrument: "overdriven_guitar", kit: "FluidR3_GM", destination: dest }).load,
+        new Soundfont(ctx, { instrument: "electric_bass_finger", kit: "FluidR3_GM", destination: dest }).load,
       ]);
       this.rhythmInst = rhythm;
       this.leadInst = lead;
