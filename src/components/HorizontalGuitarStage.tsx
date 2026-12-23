@@ -20,6 +20,7 @@ interface HorizontalGuitarStageProps {
   nextChord: ChordDefinition | null;
   anchorFingers: Set<string>;
   showNextGhost: boolean;
+  showStrumArrow?: boolean;
   strumSweepDirection: "down" | "up" | "mute" | null;
   strumSweepKey: number;
   lastPluckedString: number | null;
@@ -290,6 +291,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
   nextChord,
   anchorFingers,
   showNextGhost,
+  showStrumArrow = false,
   strumSweepDirection,
   strumSweepKey,
   lastPluckedString,
@@ -311,11 +313,12 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
     return () => clearTimeout(t);
   }, [lastPluckedString, strumSweepKey]);
 
-  // Chord mode: 7 wide frets (1..7) with left strum-arrow lane. Solo mode: STATIC 15 frets (1..15).
-  const neckLeftX = mode === "chord" ? 62 : 12;
+  // Chord mode: 7 wide frets (1..7); reserve left arrow lane only when showStrumArrow is enabled.
+  const hasArrowLane = mode === "chord" && showStrumArrow;
+  const neckLeftX = hasArrowLane ? 62 : 12;
   const numFrets = mode === "solo" ? 15 : 7;
-  const fretW = mode === "solo" ? 42.5 : 84;
-  const nutX = neckLeftX + numFrets * fretW; // ~650 in both modes!
+  const fretW = mode === "solo" ? 42.5 : hasArrowLane ? 84 : 91;
+  const nutX = neckLeftX + numFrets * fretW; // ~650 in all modes
   const fretCenterX = (absFret: number) => nutX - (absFret - 0.5) * fretW;
 
   const triggerManualPluck = (s: number) => {
@@ -795,8 +798,8 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
             </radialGradient>
           </defs>
 
-          {/* LEFT: Single Bold Strum Direction Arrow (Chord mode only, GPU-lightweight no SVG blur filter) */}
-          {mode === "chord" && (
+          {/* LEFT: Single Bold Strum Direction Arrow (Chord mode only, opt-in via showStrumArrow) */}
+          {hasArrowLane && (
             <g>
               <rect
                 x={8}

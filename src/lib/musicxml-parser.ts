@@ -17,6 +17,8 @@ export interface BandScoreNote {
   midi: number;
   velocity: number;
   role: ScorePartRole;
+  /** 0-based General MIDI program number (0..127) */
+  program?: number;
   trackId?: string;
   isMuted?: boolean;
 }
@@ -395,8 +397,10 @@ export function parseMusicXmlScore(xmlText: string): ParsedMusicXmlScore {
             timeMs,
             durationMs,
             midi,
-            velocity: info.role === "rhythm" ? 0.62 : info.role === "bass" ? 0.8 : 0.72,
+            velocity: info.role === "rhythm" ? 0.68 : info.role === "bass" ? 0.82 : 0.75,
             role: info.role,
+            // MusicXML <midi-program> is 1-based (1..128) -> convert to 0-based GM (0..127)
+            program: Math.max(0, Math.min(127, (info.midiProgram || 26) - 1)),
             trackId: partId,
             isMuted,
           });

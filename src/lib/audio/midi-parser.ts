@@ -268,6 +268,7 @@ export function parseMidiFile(buffer: ArrayBuffer): ParsedMidiScore {
         midi: rn.midi,
         velocity: rn.velocity,
         role,
+        program: rt.program,
         trackId: rt.trackId,
         isMuted: false,
       });

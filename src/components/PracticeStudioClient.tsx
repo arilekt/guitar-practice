@@ -17,8 +17,6 @@ import {
   Sliders,
   Radio,
   Sparkles,
-  Loader2,
-  Undo2,
 } from "lucide-react";
 import type { ChordEvent, ParsedLine, Song, StrumPatternId, TrackMode } from "@/types/studio";
 import { parseChordSheet } from "@/lib/chord-parser";
@@ -40,7 +38,6 @@ import {
   type StrumStroke,
 } from "@/lib/strum-patterns";
 import { saveBackingTrack, updateSong } from "@/lib/local-db";
-import { autoAlignChordsFromBlob } from "@/lib/audio/chord-aligner";
 import { parseMusicXmlScore, type XmlTabTrack } from "@/lib/musicxml-parser";
 import { parseMidiFile } from "@/lib/audio/midi-parser";
 import { BandScorePlayer } from "@/lib/audio/band-synth";
@@ -104,11 +101,10 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [durationMs, setDurationMs] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1.0);
 
-  // Discrete React state (updates ONLY when chord/beat/line/second actually changes — ZERO 60fps stutter!)
+  // Discrete React state (updates ONLY when chord/beat/line actually changes — ZERO 60fps or 1Hz stutter!)
   const [activeEventIdx, setActiveEventIdx] = useState(0);
   const [currentStepIdx, setCurrentStepIdx] = useState(0);
   const [showNextGhost, setShowNextGhost] = useState(false);
-  const [displaySec, setDisplaySec] = useState(0);
 
   // Right Control Rail / Audio Mix state
   const [trackMode, setTrackMode] = useState<TrackMode>("chord");
@@ -128,6 +124,22 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [metronomeEnabled, setMetronomeEnabled] = useState(false);
   const [simplifyChords, setSimplifyChords] = useState(false);
   const [showSubLyrics, setShowSubLyrics] = useState(true);
+  const [showStrumGuide, setShowStrumGuide] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem("guitar-studio-show-strum-guide") === "1";
+  });
+  const toggleStrumGuide = useCallback(() => {
+    setShowStrumGuide((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("guitar-studio-show-strum-guide", next ? "1" : "0");
+      }
+      if (!next) {
+        setSweepState((s) => ({ dir: null, key: s.key }));
+      }
+      return next;
+    });
+  }, []);
   const [fingerpickPatternId, setFingerpickPatternId] =
     useState<FingerpickPatternId>("pick-basic");
   const [customPickSteps, setCustomPickSteps] = useState<PickStep[] | null>(null);
@@ -194,19 +206,15 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   }>({ dir: null, key: 0 });
   const [lastPluckedString, setLastPluckedString] = useState<number | null>(null);
 
-  // Direct DOM refs for butter-smooth 60fps scrubber, TAB highway & lyric sweep without React re-renders
+  // Direct DOM refs for butter-smooth 60fps scrubber, clock, TAB highway & lyric sweep without React re-renders
   const currentMsRef = useRef(0);
   const scrubberRef = useRef<HTMLInputElement | null>(null);
+  const timeDisplayRef = useRef<HTMLSpanElement | null>(null);
   const tabTrackRef = useRef<HTMLDivElement | null>(null);
   const activeSweepSpanRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const activeLineContainerRef = useRef<HTMLDivElement | null>(null);
 
   const engineRef = useRef<BackingAudioEngine | null>(null);
-  const backingBlobRef = useRef<Blob | null>(null);
-  const [syncedEventsOverride, setSyncedEventsOverride] = useState<ChordEvent[] | null>(null);
-  const [prevEventsBeforeAutoSync, setPrevEventsBeforeAutoSync] = useState<ChordEvent[] | null>(null);
-  const [autoSyncing, setAutoSyncing] = useState(false);
-  const [autoSyncBadge, setAutoSyncBadge] = useState<string | null>(null);
   const virtualRafRef = useRef<number | null>(null);
   const virtualStartRef = useRef(0);
   const virtualBaseMsRef = useRef(0);
@@ -217,13 +225,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const lastGhostRef = useRef(false);
 
   const parsed = useMemo(
-    () =>
-      parseChordSheet(
-        song.rawChordText,
-        song.bpm,
-        syncedEventsOverride ?? song.chordEvents
-      ),
-    [song.rawChordText, song.bpm, song.chordEvents, syncedEventsOverride]
+    () => parseChordSheet(song.rawChordText, song.bpm, song.chordEvents),
+    [song.rawChordText, song.bpm, song.chordEvents]
   );
 
   const soloTabEvents = useMemo(() => {
@@ -343,6 +346,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     strumSubdivision,
     metronomeEnabled,
     simplifyChords,
+    showStrumGuide,
     pickSteps: activePickSteps,
     trackMode,
   });
@@ -360,6 +364,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     strumSubdivision,
     metronomeEnabled,
     simplifyChords,
+    showStrumGuide,
     pickSteps: activePickSteps,
     trackMode,
   };
@@ -382,11 +387,13 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         bandPlayerRef.current?.syncClock(scoreMs);
       }
 
-      // 2. Update displayed second only when integer second changes
+      // 2. Update displayed second directly via DOM ref (zero React re-renders!)
       const sec = Math.floor(ms / 1000);
       if (sec !== lastSecRef.current) {
         lastSecRef.current = sec;
-        setDisplaySec(sec);
+        if (timeDisplayRef.current) {
+          timeDisplayRef.current.textContent = formatTime(sec * 1000);
+        }
       }
 
       // 3. Find active chord event index
@@ -509,7 +516,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         if (uniqueStepKey !== lastGlobalStepRef.current) {
           lastGlobalStepRef.current = uniqueStepKey;
           const stepIdx = ((localStep % 8) + 8) % 8;
-          setCurrentStepIdx(stepIdx);
+          if (cfg.showStrumGuide) {
+            setCurrentStepIdx(stepIdx);
+          }
 
           if (triggerAudio) {
             // Optional Metronome click on quarter-note beats (steps 0, 2, 4, 6; accented on Beat 1)
@@ -523,7 +532,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
             if (cfg.playTechnique === "pick") {
               const pStep = cfg.pickSteps[stepIdx] ?? "-";
-              setSweepState((prev) => ({ dir: null, key: prev.key }));
+              if (cfg.showStrumGuide) {
+                setSweepState((prev) => ({ dir: null, key: prev.key }));
+              }
               if (pStep !== "-" && !soloActiveNow) {
                 const chordName = transposeChord(curEv.chord, cfg.transpose);
                 const def = getChordDefinition(chordName);
@@ -535,9 +546,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                     volume: cfg.volume,
                     accent,
                   }).then((plucked) => {
-                    if (plucked !== null) setLastPluckedString(plucked);
+                    if (plucked !== null && cfg.showStrumGuide) setLastPluckedString(plucked);
                   });
-                } else {
+                } else if (cfg.showStrumGuide) {
                   const bassIdx = def.frets.findIndex((f) => f >= 0);
                   const visIdx =
                     pStep === "B"
@@ -562,7 +573,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
               const stroke = beatSteps[stepIdx];
               if (stroke === "D" || stroke === "U") {
                 const dir = stroke === "D" ? "down" : "up";
-                setSweepState((prev) => ({ dir, key: prev.key + 1 }));
+                if (cfg.showStrumGuide) {
+                  setSweepState((prev) => ({ dir, key: prev.key + 1 }));
+                }
                 if (cfg.enabled && !soloActiveNow && !hasBandScoreRef.current) {
                   const chordName = transposeChord(curEv.chord, cfg.transpose);
                   const def = getChordDefinition(chordName);
@@ -585,7 +598,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                 }
               } else if (stroke === "M") {
                 // Chuck / Mute stroke ("ตบสายหยุดเสียง" — chokes ringing strings!)
-                setSweepState((prev) => ({ dir: "mute", key: prev.key + 1 }));
+                if (cfg.showStrumGuide) {
+                  setSweepState((prev) => ({ dir: "mute", key: prev.key + 1 }));
+                }
                 if (cfg.enabled && !soloActiveNow && !hasBandScoreRef.current) {
                   void playChuckMute({
                     tone: cfg.tone,
@@ -593,7 +608,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                     volume: cfg.volume,
                   });
                 }
-              } else {
+              } else if (cfg.showStrumGuide) {
                 // Rest beat: dim the up/down indicator instead of leaving the previous arrow stuck lit
                 setSweepState((prev) => ({ dir: null, key: prev.key }));
               }
@@ -641,7 +656,6 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
       if (cancelled) return;
       if (backingBlob) {
-        backingBlobRef.current = backingBlob;
         setHasLocalBacking(true);
         setAudioMixMode("backing"); // MP3 is loaded -> play backing by default
         const dur = await engine.loadBackingBlob(backingBlob);
@@ -1070,53 +1084,6 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     handleSeekMs(timestampMs);
   };
 
-  const handleAutoSyncInStudio = async () => {
-    const blob = backingBlobRef.current;
-    if (!blob || autoSyncing || events.length === 0) return;
-    // Pause playback cleanly before heavy FFT/Viterbi work so playback never freezes/stalls
-    const wasPlaying = isPlaying;
-    if (wasPlaying) {
-      pausePlayback();
-    }
-    setAutoSyncing(true);
-    setAutoSyncBadge("กำลังวิเคราะห์เสียง...");
-    await new Promise((r) => setTimeout(r, 30));
-    try {
-      setPrevEventsBeforeAutoSync(events.map((e) => ({ ...e })));
-      const result = await autoAlignChordsFromBlob(blob, events, song.bpm, parsed.lines);
-      lastEventIdxRef.current = -1;
-      lastGlobalStepRef.current = -1;
-      setSyncedEventsOverride(result.events);
-      setStrumPatternId(result.detectedStrumPatternId);
-      setSectionStrums(result.detectedSectionStrums);
-      setCustomSteps(null);
-      await persistSongPatch({
-        chordEvents: result.events,
-        strumPattern: result.detectedStrumPatternId,
-        sectionStrums: result.detectedSectionStrums,
-      });
-      const secCount = Object.keys(result.detectedSectionStrums).length;
-      const capoText =
-        result.detectedCapoShift > 0 ? ` · Capo +${result.detectedCapoShift}` : "";
-      setAutoSyncBadge(
-        `ซิงก์แล้ว ~${result.confidencePct}%${secCount > 0 ? ` · ${secCount} ท่อน` : ""}${capoText}`
-      );
-    } catch {
-      setAutoSyncBadge("ซิงก์ไม่สำเร็จ");
-    } finally {
-      setAutoSyncing(false);
-    }
-  };
-
-  const handleUndoAutoSync = async () => {
-    if (!prevEventsBeforeAutoSync) return;
-    setSyncedEventsOverride(prevEventsBeforeAutoSync);
-    setCustomSteps(null);
-    await persistSongPatch({ chordEvents: prevEventsBeforeAutoSync });
-    setPrevEventsBeforeAutoSync(null);
-    setAutoSyncBadge(null);
-  };
-
   return (
     <div className="min-h-screen flex flex-col bg-[#0b0c0e] text-[#f5f5f4] overflow-x-hidden">
       {cloudMediaStatus && (
@@ -1315,7 +1282,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             nextChord={nextChordDef}
             anchorFingers={anchorWithNext}
             showNextGhost={showNextGhost}
-            strumSweepDirection={sweepState.dir}
+            showStrumArrow={showStrumGuide}
+            strumSweepDirection={showStrumGuide ? sweepState.dir : null}
             strumSweepKey={sweepState.key}
             lastPluckedString={lastPluckedString}
             synthSettings={synthSettingsObj}
@@ -1333,11 +1301,12 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             onSeekTabMs={handleSeekMs}
           />
 
-          {/* Compact 8-Beat Strum Strip & Manual Strum Controls (Hidden on mobile portrait to prioritize Guitar + Lyrics) */}
-          {!(
-            trackMode === "solo" ||
-            (trackMode === "auto" && activeTabIdx >= 0)
-          ) && (
+          {/* Compact 8-Beat Strum Strip & Manual Strum Controls (Opt-in via showStrumGuide, default OFF for smooth web playback) */}
+          {showStrumGuide &&
+            !(
+              trackMode === "solo" ||
+              (trackMode === "auto" && activeTabIdx >= 0)
+            ) && (
             <div className="hidden md:block pt-0.5 space-y-1">
               <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1821,6 +1790,56 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                     </div>
                   </div>
 
+                  {/* Optional Practice Display & Assist Toggles (tucked out of main player bar) */}
+                  <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.07] pb-2.5 text-xs">
+                    <span className="text-zinc-400">ตัวช่วยซ้อม:</span>
+                    <button
+                      type="button"
+                      onClick={toggleStrumGuide}
+                      className={`cursor-pointer rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+                        showStrumGuide
+                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                          : "border-white/10 bg-[#0e1013] text-zinc-400 hover:text-stone-200"
+                      }`}
+                      title="แสดง/ซ่อนลูกศรดีดขึ้นลงและแถบจังหวะ 8 ช่อง (ปิดไว้เพื่อความลื่น)"
+                    >
+                      ลูกศรดีดขึ้นลง: {showStrumGuide ? "เปิด" : "ปิด"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimplifyChords((v) => !v)}
+                      className={`cursor-pointer rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+                        simplifyChords
+                          ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                          : "border-white/10 bg-[#0e1013] text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      คอร์ดง่าย: {simplifyChords ? "เปิด" : "ปิด"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCountInEnabled((v) => !v)}
+                      className={`cursor-pointer rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+                        countInEnabled
+                          ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                          : "border-white/10 bg-[#0e1013] text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      นับ 1-4: {countInEnabled ? "เปิด" : "ปิด"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMetronomeEnabled((v) => !v)}
+                      className={`cursor-pointer rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+                        metronomeEnabled
+                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                          : "border-white/10 bg-[#0e1013] text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      คลิกจังหวะ: {metronomeEnabled ? "เปิด" : "ปิด"}
+                    </button>
+                  </div>
+
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 items-end">
                     <div className="space-y-2">
                       <span className="text-xs font-medium text-zinc-300">รูปแบบกีตาร์</span>
@@ -1996,7 +2015,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                               className="cursor-pointer rounded border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-300 hover:bg-emerald-500/25"
                               title="หยุด MP3 ตรงจังหวะแรกที่กีตาร์ขึ้น แล้วกดปุ่มนี้เพื่อตั้งจุดเริ่ม MIDI/TAB ให้ตรงกัน"
                             >
-                              ตั้งเริ่มตรงนี้ ({formatTime(displaySec * 1000)})
+                              ตั้งเริ่มตรงจุดปัจจุบัน
                             </button>
                             {events.length > 0 && (
                               <button
@@ -2116,8 +2135,11 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         <div className="mx-auto max-w-[1440px] px-2 sm:px-3 py-1.5 space-y-1.5">
           {/* 60fps DOM-driven Scrubber */}
           <div className="flex items-center gap-2.5">
-            <span className="font-mono text-[11px] text-stone-300 tabular-nums w-10">
-              {formatTime(displaySec * 1000)}
+            <span
+              ref={timeDisplayRef}
+              className="font-mono text-[11px] text-stone-300 tabular-nums w-10"
+            >
+              00:00
             </span>
             <input
               ref={scrubberRef}
@@ -2171,42 +2193,6 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
               </button>
               <button
                 type="button"
-                onClick={() => setCountInEnabled((v) => !v)}
-                className={`cursor-pointer inline-flex h-9 items-center rounded-lg border px-2 text-xs font-medium transition-colors ${
-                  countInEnabled
-                    ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
-                    : "border-white/10 bg-[#181b21] text-zinc-400 hover:text-white"
-                }`}
-                title="นับ 1-2-3-4 ก่อนเข้าเพลง (คีย์ลัด C)"
-              >
-                <span className="font-mono">1-4</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setMetronomeEnabled((v) => !v)}
-                className={`cursor-pointer inline-flex h-9 items-center rounded-lg border px-2 text-xs font-medium transition-colors ${
-                  metronomeEnabled
-                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
-                    : "border-white/10 bg-[#181b21] text-zinc-400 hover:text-white"
-                }`}
-                title="เปิด/ปิดเสียงคลิกจังหวะ Metronome (คีย์ลัด N)"
-              >
-                คลิก
-              </button>
-              <button
-                type="button"
-                onClick={() => setSimplifyChords((v) => !v)}
-                className={`cursor-pointer hidden sm:inline-flex h-9 items-center rounded-lg border px-2.5 text-xs font-medium transition-colors ${
-                  simplifyChords
-                    ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
-                    : "border-white/10 bg-[#181b21] text-zinc-400 hover:text-white"
-                }`}
-                title="ย่อคอร์ดยากเป็นคอร์ดพื้นฐาน เช่น D7→D, Asus2→A, Am/E→Am (คีย์ลัด S)"
-              >
-                คอร์ดง่าย
-              </button>
-              <button
-                type="button"
                 onClick={() => {
                   if (loopStartMs !== null || loopEndMs !== null) {
                     setLoopStartMs(null);
@@ -2231,32 +2217,6 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                   ? "Loop A–B"
                   : "A–B"}
               </button>
-              {hasLocalBacking && events.length > 0 && (
-                <button
-                  type="button"
-                  disabled={autoSyncing}
-                  onClick={() => void handleAutoSyncInStudio()}
-                  className="cursor-pointer inline-flex h-9 items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition-colors"
-                  title="วิเคราะห์เสียง MP3 (Chroma Alignment) เพื่อซิงก์คอร์ดกับเพลงอัตโนมัติ"
-                >
-                  {autoSyncing ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5" />
-                  )}
-                  {autoSyncing ? "กำลังซิงก์..." : autoSyncBadge ?? "Auto-Sync"}
-                </button>
-              )}
-              {prevEventsBeforeAutoSync && !autoSyncing && (
-                <button
-                  type="button"
-                  onClick={() => void handleUndoAutoSync()}
-                  className="cursor-pointer inline-flex h-9 items-center rounded-lg border border-white/10 bg-[#181b21] px-2 text-xs text-zinc-400 hover:text-white transition-colors"
-                  title="ย้อนกลับเวลาคอร์ดก่อน Auto-Sync"
-                >
-                  <Undo2 className="h-3.5 w-3.5" />
-                </button>
-              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs">

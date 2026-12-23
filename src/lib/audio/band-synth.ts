@@ -1,30 +1,73 @@
 "use client";
 
-import { Soundfont } from "smplr";
+import { DrumMachine, Soundfont } from "smplr";
 import { unlockAudioContext } from "@/lib/audio/strum-synth";
-import type { BandScoreNote } from "@/lib/musicxml-parser";
+import type { BandScoreNote, ScorePartRole } from "@/lib/musicxml-parser";
+
+/** Map 0-based General MIDI program number (0..127) to exact FluidR3_GM SoundFont name */
+function gmProgramToSoundfontName(program: number | undefined, role: ScorePartRole): string {
+  if (typeof program === "number" && Number.isFinite(program)) {
+    const p = Math.max(0, Math.min(127, Math.round(program)));
+    if (p === 0) return "acoustic_grand_piano";
+    if (p === 1) return "bright_acoustic_piano";
+    if (p === 2) return "electric_grand_piano";
+    if (p === 3) return "honkytonk_piano";
+    if (p === 4) return "electric_piano_1";
+    if (p === 5) return "electric_piano_2";
+    if (p >= 16 && p <= 20) return p === 18 ? "rock_organ" : "drawbar_organ";
+    if (p === 24) return "acoustic_guitar_nylon";
+    if (p === 25) return "acoustic_guitar_steel";
+    if (p === 26) return "electric_guitar_jazz";
+    if (p === 27) return "electric_guitar_clean";
+    if (p === 28) return "electric_guitar_muted";
+    if (p === 29) return "overdriven_guitar";
+    if (p === 30 || p === 31) return "distortion_guitar";
+    if (p === 32) return "acoustic_bass";
+    if (p === 33) return "electric_bass_finger";
+    if (p === 34) return "electric_bass_pick";
+    if (p === 35) return "fretless_bass";
+    if (p === 36 || p === 37) return "slap_bass_1";
+    if (p === 38 || p === 39) return "synth_bass_1";
+    if (p >= 48 && p <= 51) return "string_ensemble_1";
+    if (p === 64) return "soprano_sax";
+    if (p === 65) return "alto_sax";
+    if (p === 66) return "tenor_sax";
+    if (p === 67) return "baritone_sax";
+  }
+
+  switch (role) {
+    case "lead":
+      return "distortion_guitar";
+    case "rhythm":
+      return "acoustic_guitar_steel";
+    case "bass":
+      return "electric_bass_finger";
+    case "vocals":
+      return "tenor_sax";
+    default:
+      return "acoustic_grand_piano";
+  }
+}
 
 /**
- * Full-band Web Audio lookahead player for MusicXML scores:
- * Plays Rhythm Guitar, Lead Guitar, Electric Bass (via FluidR3_GM SoundFont)
- * and synthesized low-latency Drums scheduled onto exact AudioContext.currentTime (0ms jitter).
+ * Full-band General MIDI Web Audio lookahead player:
+ * - Maps every track to its exact GM SoundFont instrument (FluidR3_GM)
+ * - Uses sampled DrumMachine (LM-2) for realistic percussion
+ * - Preserves exact MIDI noteOn/noteOff durations so fast slides never clash
+ * - Schedules onto AudioContext.currentTime with 320ms lookahead (0ms jitter)
  */
 export class BandScorePlayer {
   private notes: BandScoreNote[] = [];
   private isPlaying = false;
   private playbackRate = 1.0;
-  private masterVolume = 0.85;
-  /** Optional allowlist of trackIds to play (null = all tracks except vocals/other) */
+  private masterVolume = 1.0;
   private enabledTrackIds: Set<string> | null = null;
   private isPreBakedMidi = false;
 
   private ctx: AudioContext | null = null;
   private bandGain: GainNode | null = null;
-  private rhythmInst: Soundfont | null = null;
-  private leadInst: Soundfont | null = null;
-  private bassInst: Soundfont | null = null;
-  private pianoInst: Soundfont | null = null;
-  private vocalInst: Soundfont | null = null;
+  private instruments = new Map<string, Soundfont>();
+  private drumKit: DrumMachine | null = null;
   private loadingPromise: Promise<void> | null = null;
 
   private startAudioTime = 0;
@@ -46,7 +89,7 @@ export class BandScorePlayer {
   setVolume(vol: number) {
     this.masterVolume = Math.max(0, Math.min(2.5, vol));
     if (this.bandGain && this.ctx) {
-      this.bandGain.gain.setTargetAtTime(this.masterVolume * 3.2, this.ctx.currentTime, 0.02);
+      this.bandGain.gain.setTargetAtTime(this.masterVolume * 1.45, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -67,22 +110,45 @@ export class BandScorePlayer {
     }
   }
 
+  private getRequiredInstrumentNames(): string[] {
+    const names = new Set<string>();
+    for (let i = 0; i < this.notes.length; i++) {
+      const n = this.notes[i];
+      if (n.role === "drums") continue;
+      names.add(gmProgramToSoundfontName(n.program, n.role));
+    }
+    if (names.size === 0) {
+      names.add("acoustic_guitar_steel");
+      names.add("distortion_guitar");
+      names.add("electric_bass_finger");
+    }
+    return Array.from(names);
+  }
+
   private async ensureInstruments(): Promise<void> {
     const ctx = await unlockAudioContext();
     this.ctx = ctx;
+
     if (!this.bandGain) {
       this.bandGain = ctx.createGain();
-      this.bandGain.gain.value = this.masterVolume * 3.2;
+      this.bandGain.gain.value = this.masterVolume * 1.45;
       const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = -3;
-      limiter.knee.value = 6;
-      limiter.ratio.value = 12;
-      limiter.attack.value = 0.003;
-      limiter.release.value = 0.08;
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 12;
+      limiter.ratio.value = 3.5;
+      limiter.attack.value = 0.005;
+      limiter.release.value = 0.12;
       this.bandGain.connect(limiter);
       limiter.connect(ctx.destination);
     }
-    if (this.rhythmInst && this.leadInst && this.bassInst) return;
+
+    const needed = this.getRequiredInstrumentNames().filter(
+      (name) => !this.instruments.has(name)
+    );
+    const hasDrums = this.notes.some((n) => n.role === "drums");
+    const needDrums = hasDrums && !this.drumKit;
+
+    if (needed.length === 0 && !needDrums) return;
     if (this.loadingPromise) {
       await this.loadingPromise;
       return;
@@ -90,18 +156,39 @@ export class BandScorePlayer {
 
     const dest = this.bandGain;
     this.loadingPromise = (async () => {
-      const [rhythm, lead, bass, piano, vocal] = await Promise.all([
-        new Soundfont(ctx, { instrument: "acoustic_guitar_steel", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
-        new Soundfont(ctx, { instrument: "overdriven_guitar", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
-        new Soundfont(ctx, { instrument: "electric_bass_finger", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
-        new Soundfont(ctx, { instrument: "acoustic_grand_piano", kit: "FluidR3_GM", volume: 110, destination: dest }).load,
-        new Soundfont(ctx, { instrument: "tenor_sax", kit: "FluidR3_GM", volume: 105, destination: dest }).load,
-      ]);
-      this.rhythmInst = rhythm;
-      this.leadInst = lead;
-      this.bassInst = bass;
-      this.pianoInst = piano;
-      this.vocalInst = vocal;
+      const tasks: Promise<void>[] = needed.map(async (instName) => {
+        try {
+          const sf = await new Soundfont(ctx, {
+            instrument: instName,
+            kit: "FluidR3_GM",
+            volume: 120,
+            destination: dest,
+          }).load;
+          this.instruments.set(instName, sf);
+        } catch {
+          // Fallback to acoustic guitar if a specific GM instrument fails to load
+        }
+      });
+
+      if (needDrums) {
+        tasks.push(
+          (async () => {
+            try {
+              const dm = new DrumMachine(ctx, {
+                instrument: "LM-2",
+                volume: 105,
+                destination: dest,
+              });
+              await dm.load;
+              this.drumKit = dm;
+            } catch {
+              this.drumKit = null;
+            }
+          })()
+        );
+      }
+
+      await Promise.all(tasks);
     })();
 
     try {
@@ -113,7 +200,10 @@ export class BandScorePlayer {
 
   private getCurrentSongMs(): number {
     if (!this.ctx || !this.isPlaying) return this.startSongMs;
-    return this.startSongMs + (this.ctx.currentTime - this.startAudioTime) * 1000 * this.playbackRate;
+    return (
+      this.startSongMs +
+      (this.ctx.currentTime - this.startAudioTime) * 1000 * this.playbackRate
+    );
   }
 
   private findIndexForMs(ms: number): number {
@@ -127,78 +217,76 @@ export class BandScorePlayer {
     return lo;
   }
 
-  private scheduleDrumHit(ctx: AudioContext, when: number, midi: number, gainLevel: number) {
-    const vol = Math.max(0.01, Math.min(0.8, gainLevel * this.masterVolume));
-    // Kick (35, 36, 37)
+  private scheduleDrumHit(ctx: AudioContext, when: number, midi: number, velocity: number) {
+    if (this.drumKit) {
+      let pad = "hh";
+      if (midi <= 36) pad = "kick";
+      else if (midi === 38 || midi === 40) pad = "snare";
+      else if (midi === 37 || midi === 39) pad = "rim";
+      else if (midi === 42 || midi === 44) pad = "hh";
+      else if (midi === 46) pad = "hh_open";
+      else if (midi >= 49) pad = "crash";
+      else pad = "tom";
+      try {
+        this.drumKit.start({
+          note: pad,
+          time: when,
+          velocity: Math.round(Math.max(25, Math.min(115, velocity * 100))),
+        });
+        return;
+      } catch {
+        // fall through to synth fallback
+      }
+    }
+
+    const dest = this.bandGain ?? ctx.destination;
+    const vol = Math.max(0.02, Math.min(0.65, velocity * 0.5));
     if (midi <= 37) {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
-      osc.frequency.setValueAtTime(145, when);
+      osc.frequency.setValueAtTime(140, when);
       osc.frequency.exponentialRampToValueAtTime(42, when + 0.11);
       gain.gain.setValueAtTime(vol * 0.9, when);
       gain.gain.exponentialRampToValueAtTime(0.001, when + 0.16);
       osc.connect(gain);
-      gain.connect(this.bandGain ?? ctx.destination);
+      gain.connect(dest);
       osc.start(when);
       osc.stop(when + 0.17);
       return;
     }
 
-    // Snare (38, 39, 40)
-    if (midi >= 38 && midi <= 40) {
-      const len = Math.floor(ctx.sampleRate * 0.12);
-      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-      const ch = buf.getChannelData(0);
-      for (let i = 0; i < len; i++) {
-        ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.035));
-      }
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      const bp = ctx.createBiquadFilter();
-      bp.type = "bandpass";
-      bp.frequency.value = 1800;
-      const gain = ctx.createGain();
-      gain.gain.setValueAtTime(vol * 0.65, when);
-      gain.gain.exponentialRampToValueAtTime(0.001, when + 0.12);
-      src.connect(bp);
-      bp.connect(gain);
-      gain.connect(this.bandGain ?? ctx.destination);
-      src.start(when);
-      return;
-    }
-
-    // Hi-hat / Cymbal (42+)
     const isCrash = midi >= 49;
-    const dur = isCrash ? 0.28 : 0.055;
+    const dur = isCrash ? 0.25 : 0.06;
     const len = Math.floor(ctx.sampleRate * dur);
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
     const ch = buf.getChannelData(0);
     for (let i = 0; i < len; i++) {
-      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * (isCrash ? 0.09 : 0.018)));
+      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * (isCrash ? 0.08 : 0.02)));
     }
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const hp = ctx.createBiquadFilter();
     hp.type = "highpass";
-    hp.frequency.value = isCrash ? 5500 : 7500;
+    hp.frequency.value = midi >= 38 && midi <= 40 ? 1500 : 6500;
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(vol * (isCrash ? 0.35 : 0.25), when);
+    gain.gain.setValueAtTime(vol * 0.35, when);
     gain.gain.exponentialRampToValueAtTime(0.001, when + dur);
     src.connect(hp);
     hp.connect(gain);
-    gain.connect(this.bandGain ?? ctx.destination);
+    gain.connect(dest);
     src.start(when);
   }
 
-  private scheduleMutedChuck(ctx: AudioContext, when: number, gainLevel: number) {
-    const vol = Math.max(0.02, Math.min(0.65, gainLevel * this.masterVolume * 0.55));
-    const dur = 0.055;
+  private scheduleMutedChuck(ctx: AudioContext, when: number, velocity: number) {
+    const dest = this.bandGain ?? ctx.destination;
+    const vol = Math.max(0.02, Math.min(0.5, velocity * 0.4));
+    const dur = 0.05;
     const len = Math.floor(ctx.sampleRate * dur);
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
     const ch = buf.getChannelData(0);
     for (let i = 0; i < len; i++) {
-      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.014));
+      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.013));
     }
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -211,14 +299,28 @@ export class BandScorePlayer {
     gain.gain.exponentialRampToValueAtTime(0.001, when + dur);
     src.connect(bp);
     bp.connect(gain);
-    gain.connect(this.bandGain ?? ctx.destination);
+    gain.connect(dest);
     src.start(when);
+  }
+
+  private stopAllVoices() {
+    for (const inst of this.instruments.values()) {
+      try {
+        inst.stop();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      this.drumKit?.stop();
+    } catch {
+      // ignore
+    }
   }
 
   private tickScheduler = () => {
     if (!this.isPlaying || !this.ctx) return;
     const ctx = this.ctx;
-    // Generous 320ms lookahead so Web Audio hardware clock plays smoothly even if React renders
     const lookaheadMs = 320;
     const currentSongMs = this.getCurrentSongMs();
     const horizonSongMs = currentSongMs + lookaheadMs * this.playbackRate;
@@ -227,7 +329,6 @@ export class BandScorePlayer {
       const n = this.notes[this.nextNoteIdx];
       if (n.timeMs > horizonSongMs) break;
 
-      // Respect per-track Mixer mute/solo selection (when null, play full MIDI including melody & piano like Media Player)
       if (this.enabledTrackIds && n.trackId && !this.enabledTrackIds.has(n.trackId)) {
         this.nextNoteIdx++;
         continue;
@@ -249,23 +350,22 @@ export class BandScorePlayer {
         this.nextNoteIdx = j;
 
         const offsetSec = (n.timeMs - currentSongMs) / (1000 * this.playbackRate);
-        if (offsetSec < -0.05 || !this.rhythmInst) continue;
+        const inst = this.instruments.get(gmProgramToSoundfontName(n.program, n.role));
+        if (offsetSec < -0.05 || !inst) continue;
+
         const baseWhen = Math.max(ctx.currentTime + 0.005, ctx.currentTime + offsetSec);
-        // Alternate downstroke (low->high) / upstroke (high->low) based on chord index parity
         const isUpstroke = chordBatch.length <= 4 && Math.round(n.timeMs / 250) % 2 === 1;
         chordBatch.sort((a, b) => (isUpstroke ? b.midi - a.midi : a.midi - b.midi));
 
-        const durSec = Math.max(0.08, Math.min(2.4, n.durationMs / (1000 * this.playbackRate)));
+        const durSec = Math.max(0.06, Math.min(3.2, n.durationMs / (1000 * this.playbackRate)));
         const rollSec = chordBatch.length >= 4 ? 0.011 : 0.008;
 
         for (let s = 0; s < chordBatch.length; s++) {
           const cn = chordBatch[s];
           const taper = Math.max(0.75, 1 - s * 0.04);
-          const vel = Math.round(
-            Math.max(18, Math.min(118, cn.velocity * this.masterVolume * 108 * taper))
-          );
+          const vel = Math.round(Math.max(20, Math.min(120, cn.velocity * 105 * taper)));
           try {
-            this.rhythmInst.start({
+            inst.start({
               note: cn.midi,
               time: baseWhen + s * rollSec,
               duration: durSec,
@@ -283,9 +383,8 @@ export class BandScorePlayer {
       const offsetSec = (n.timeMs - currentSongMs) / (1000 * this.playbackRate);
       if (offsetSec < -0.05) continue;
       const when = Math.max(ctx.currentTime + 0.005, ctx.currentTime + offsetSec);
-      // Add natural +0.18s sustain/release tail so notes ring smoothly like GM Media Player (no staccato chopping)
-      const rawDurSec = n.durationMs / (1000 * this.playbackRate);
-      const durSec = Math.max(0.24, Math.min(3.5, rawDurSec + 0.18));
+      // Respect exact MIDI noteOn/noteOff duration (prevents 8ms-38ms chromatic slides from clashing!)
+      const durSec = Math.max(0.02, Math.min(4.0, n.durationMs / (1000 * this.playbackRate)));
 
       if (n.role === "drums") {
         this.scheduleDrumHit(ctx, when, n.midi, n.velocity);
@@ -300,28 +399,18 @@ export class BandScorePlayer {
         continue;
       }
 
-      const inst =
-        n.role === "bass"
-          ? this.bassInst
-          : n.role === "lead"
-          ? this.leadInst
-          : n.role === "vocals"
-          ? this.vocalInst
-          : n.role === "other"
-          ? this.pianoInst
-          : this.rhythmInst;
+      const instName = gmProgramToSoundfontName(n.program, n.role);
+      const inst = this.instruments.get(instName);
       if (!inst) continue;
 
-      const roleGain = n.role === "vocals" ? 0.72 : n.role === "other" ? 0.8 : 1.0;
-      const gain = Math.round(
-        Math.max(24, Math.min(127, n.velocity * roleGain * 115))
-      );
+      const roleGain = n.role === "vocals" ? 0.78 : n.role === "other" ? 0.85 : 1.0;
+      const vel = Math.round(Math.max(20, Math.min(124, n.velocity * roleGain * 112)));
       try {
         inst.start({
           note: n.midi,
           time: when,
           duration: durSec,
-          velocity: gain,
+          velocity: vel,
         });
       } catch {
         // ignore single-note scheduling errors
@@ -335,7 +424,6 @@ export class BandScorePlayer {
     if (!this.ctx) return;
 
     this.playbackRate = Math.max(0.25, Math.min(2, playbackRate));
-    // Allow negative startMs so MIDI waits cleanly for MP3 intro offset before Note #1 enters
     this.startSongMs = startMs;
     this.startAudioTime = this.ctx.currentTime;
     this.nextNoteIdx = this.findIndexForMs(Math.max(0, this.startSongMs));
@@ -349,18 +437,9 @@ export class BandScorePlayer {
   syncClock(songMs: number, forceSeek = false) {
     if (!this.isPlaying || !this.ctx) return;
     const drift = Math.abs(songMs - this.getCurrentSongMs());
-    // Never reset on normal HTMLAudioElement 40-120ms jitter; only on real seek or >350ms drift
     if (!forceSeek && drift <= 350) return;
 
-    try {
-      this.rhythmInst?.stop();
-      this.leadInst?.stop();
-      this.bassInst?.stop();
-      this.pianoInst?.stop();
-      this.vocalInst?.stop();
-    } catch {
-      // ignore
-    }
+    this.stopAllVoices();
     this.startSongMs = songMs;
     this.startAudioTime = this.ctx.currentTime;
     this.nextNoteIdx = this.findIndexForMs(Math.max(0, songMs));
@@ -373,15 +452,7 @@ export class BandScorePlayer {
       window.clearInterval(this.timerId);
       this.timerId = null;
     }
-    try {
-      this.rhythmInst?.stop();
-      this.leadInst?.stop();
-      this.bassInst?.stop();
-      this.pianoInst?.stop();
-      this.vocalInst?.stop();
-    } catch {
-      // ignore
-    }
+    this.stopAllVoices();
   }
 
   dispose() {
