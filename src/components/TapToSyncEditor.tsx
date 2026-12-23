@@ -143,10 +143,11 @@ export function TapToSyncEditor({
     chord: string;
   } | null>(null);
 
-  // Audio mix: Backing track + Guitar Guide synth
+  // Audio mix: Backing track + Guitar Guide synth + MIDI score
   const [guideEnabled, setGuideEnabled] = useState(true);
   const [guideVolume, setGuideVolume] = useState(0.85);
   const [backingVolume, setBackingVolume] = useState(0.9);
+  const [midiVolume, setMidiVolume] = useState(1.4);
   const [vocalCut, setVocalCut] = useState(0);
   const [lowCutHz, setLowCutHz] = useState(200);
 
@@ -254,19 +255,19 @@ export function TapToSyncEditor({
     };
   }, [songId]);
 
-  // Sync independent MIDI audio toggle in Edit Sync (can play alongside MP3 to compare sync!)
+  // Sync independent MIDI audio toggle & volume in Edit Sync (can play alongside MP3 to compare sync!)
   useEffect(() => {
     const bp = midiPlayerRef.current;
     if (!bp || midiMiniNotes.length === 0) return;
     bp.setPlaybackRate(playbackRate);
-    bp.setVolume(backingVolume);
+    bp.setVolume(midiVolume);
     if (isPlaying && midiAudioEnabled) {
       void bp.play(currentMs - midiOffsetMs, playbackRate);
     } else {
       bp.pause();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, midiAudioEnabled, playbackRate, backingVolume, midiMiniNotes.length, midiOffsetMs]);
+  }, [isPlaying, midiAudioEnabled, playbackRate, midiVolume, midiMiniNotes.length, midiOffsetMs]);
   const prevWaveBackupRef = useRef<{ blob: Blob; waveform: WaveformData | null } | null>(null);
 
   const lastStrummedEventIdRef = useRef<string | null>(null);
@@ -1727,6 +1728,30 @@ export function TapToSyncEditor({
             {Math.round(guideVolume * 100)}%
           </span>
         </label>
+
+        {midiMiniNotes.length > 0 && (
+          <label className="flex items-center gap-2">
+            {midiAudioEnabled ? (
+              <Volume2 className="h-3.5 w-3.5 text-violet-400" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5 text-zinc-500" />
+            )}
+            <span className="text-zinc-400">เสียง MIDI</span>
+            <input
+              type="range"
+              min={0}
+              max={2.2}
+              step={0.1}
+              value={midiVolume}
+              disabled={!midiAudioEnabled}
+              onChange={(e) => setMidiVolume(parseFloat(e.target.value))}
+              className="studio-range w-24 disabled:opacity-40"
+            />
+            <span className="font-mono text-violet-300 w-10 tabular-nums">
+              {Math.round(midiVolume * 100)}%
+            </span>
+          </label>
+        )}
 
         {backingBlob && (
           <label className="flex items-center gap-2">

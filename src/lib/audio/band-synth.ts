@@ -41,7 +41,7 @@ export class BandScorePlayer {
   }
 
   setVolume(vol: number) {
-    this.masterVolume = Math.max(0, Math.min(1.3, vol));
+    this.masterVolume = Math.max(0, Math.min(2.2, vol));
   }
 
   setPlaybackRate(rate: number) {
