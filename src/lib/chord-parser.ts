@@ -73,6 +73,24 @@ export function parseChordSheet(
       continue;
     }
 
+    // Secondary language / pronunciation overlay line (`|| คำอ่านภาษาไทย`)
+    // Attached to the preceding non-section lyric line without changing lineIndex or chordEvents.
+    if (trimmed.startsWith("||")) {
+      const subText = trimmed.slice(2).trim();
+      if (subText) {
+        for (let k = lines.length - 1; k >= 0; k--) {
+          if (!lines[k].isSectionHeader) {
+            lines[k].subLyric = lines[k].subLyric
+              ? `${lines[k].subLyric} ${subText}`
+              : subText;
+            break;
+          }
+        }
+      }
+      i++;
+      continue;
+    }
+
     // Section headers like [Verse 1] or [Chorus]
     if (SECTION_LABEL_REGEX.test(trimmed)) {
       const label = trimmed.replace(/^\[|\]$/g, "").replace(/:$/, "").trim();
@@ -222,4 +240,128 @@ export function parseChordSheet(
     uniqueChords: Array.from(uniqueSet),
     chordEvents,
   };
+}
+
+function normalizeSectionKey(label: string): string {
+  return label
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/:$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isChordOnlyRawLine(line: string): boolean {
+  const withoutChords = line.replace(/\[[^\]]+\]/g, "").trim();
+  if (!withoutChords) return true;
+  return isChordOverLyricLine(line);
+}
+
+/**
+ * Merges a pasted block of secondary lyrics / Thai pronunciation (with optional section headers
+ * like "Verse 1", "Pre-Chorus 1", "Chorus 1") into an existing rawChordText as `|| ...` lines
+ * right under each matching lyric line — preserving all existing chords and sync timestamps.
+ */
+export function mergeSubLyricsIntoChordText(
+  rawChordText: string,
+  subLyricBlock: string
+): { merged: string; matchedLines: number } {
+  // Remove any previous `||` overlay lines first so re-pasting replaces cleanly
+  const baseLines = rawChordText
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("||"));
+
+  const subRawLines = subLyricBlock
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (subRawLines.length === 0) {
+    return { merged: baseLines.join("\n"), matchedLines: 0 };
+  }
+
+  // Parse pasted sub-lyrics into section queues
+  const sectionQueues: Array<{ key: string; baseType: string; lines: string[] }> = [];
+  let currentQueue: { key: string; baseType: string; lines: string[] } | null = null;
+  let hasAnySubHeader = false;
+
+  for (const l of subRawLines) {
+    if (SECTION_LABEL_REGEX.test(l)) {
+      hasAnySubHeader = true;
+      const key = normalizeSectionKey(l);
+      const baseType = key.replace(/\s*\d+$/, "").trim();
+      currentQueue = { key, baseType, lines: [] };
+      sectionQueues.push(currentQueue);
+    } else {
+      if (!currentQueue) {
+        currentQueue = { key: "", baseType: "", lines: [] };
+        sectionQueues.push(currentQueue);
+      }
+      currentQueue.lines.push(l);
+    }
+  }
+
+  const out: string[] = [];
+  let matchedLines = 0;
+
+  if (!hasAnySubHeader) {
+    // Simple 1-to-1 sequential attach onto every non-chord-only lyric line
+    const flatSubs = sectionQueues.flatMap((q) => q.lines);
+    let subIdx = 0;
+    for (const line of baseLines) {
+      out.push(line);
+      const t = line.trim();
+      if (!t || SECTION_LABEL_REGEX.test(t) || isChordOnlyRawLine(t)) continue;
+      if (subIdx < flatSubs.length) {
+        out.push(`|| ${flatSubs[subIdx++]}`);
+        matchedLines++;
+      }
+    }
+    return { merged: out.join("\n"), matchedLines };
+  }
+
+  // Section-aware attach: match each section in baseLines to its matching queue in order
+  const usedQueueIdx = new Set<number>();
+  let activeQueue: string[] | null = null;
+  let activePos = 0;
+
+  const pickQueueForSection = (rawHeader: string): string[] | null => {
+    const key = normalizeSectionKey(rawHeader);
+    const baseType = key.replace(/\s*\d+$/, "").trim();
+    // 1) Exact section key match (e.g. "verse 1" == "verse 1")
+    for (let q = 0; q < sectionQueues.length; q++) {
+      if (!usedQueueIdx.has(q) && sectionQueues[q].key === key) {
+        usedQueueIdx.add(q);
+        return sectionQueues[q].lines;
+      }
+    }
+    // 2) Same base section type in chronological order (e.g. "[Chorus]" -> "Chorus 1", then "Chorus 2")
+    for (let q = 0; q < sectionQueues.length; q++) {
+      if (!usedQueueIdx.has(q) && sectionQueues[q].baseType === baseType) {
+        usedQueueIdx.add(q);
+        return sectionQueues[q].lines;
+      }
+    }
+    return null;
+  };
+
+  for (const line of baseLines) {
+    out.push(line);
+    const t = line.trim();
+    if (!t) continue;
+    if (SECTION_LABEL_REGEX.test(t)) {
+      activeQueue = pickQueueForSection(t);
+      activePos = 0;
+      continue;
+    }
+    if (isChordOnlyRawLine(t)) continue;
+    if (activeQueue && activePos < activeQueue.length) {
+      out.push(`|| ${activeQueue[activePos++]}`);
+      matchedLines++;
+    }
+  }
+
+  return { merged: out.join("\n"), matchedLines };
 }

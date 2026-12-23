@@ -93,6 +93,8 @@ export interface ParsedLine {
   segments: ParsedSegment[];
   isSectionHeader?: boolean;
   sectionLabel?: string;
+  /** Optional secondary language / Thai pronunciation line rendered directly under the main lyric */
+  subLyric?: string;
 }
 
 export interface LocalMediaAsset {

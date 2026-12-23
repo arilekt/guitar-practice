@@ -126,6 +126,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const countInTimerRef = useRef<number | null>(null);
   const [metronomeEnabled, setMetronomeEnabled] = useState(false);
   const [simplifyChords, setSimplifyChords] = useState(false);
+  const [showSubLyrics, setShowSubLyrics] = useState(true);
   const [fingerpickPatternId, setFingerpickPatternId] =
     useState<FingerpickPatternId>("pick-basic");
   const [customPickSteps, setCustomPickSteps] = useState<PickStep[] | null>(null);
@@ -1415,7 +1416,21 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         </section>
 
         {/* SECONDARY STAGE: Multi-Line Smooth Fading Karaoke Lyrics (Transport moved to Sticky Bottom Bar) */}
-        <section className="studio-surface rounded-2xl overflow-hidden">
+        <section className="studio-surface relative rounded-2xl overflow-hidden">
+          {lyricLines.some((item) => Boolean(item.line.subLyric)) && (
+            <button
+              type="button"
+              onClick={() => setShowSubLyrics((v) => !v)}
+              className={`cursor-pointer absolute right-3 top-2.5 z-20 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                showSubLyrics
+                  ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
+                  : "border-white/10 bg-[#14171d]/90 text-zinc-400 hover:text-stone-200"
+              }`}
+              title="แสดง/ซ่อนบรรทัดคำอ่านหรือคำแปลภาษาที่ 2"
+            >
+              คำอ่าน: {showSubLyrics ? "เปิด" : "ปิด"}
+            </button>
+          )}
           <div
             className="relative h-[46vh] min-h-[290px] sm:h-[44vh] sm:min-h-[340px] lg:h-[410px] overflow-y-auto px-3 sm:px-8 py-4 sm:py-6 scroll-smooth"
             style={{
@@ -1550,6 +1565,19 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                         );
                       })}
                     </div>
+                    {showSubLyrics && line.subLyric && (
+                      <div
+                        className={`mt-1 text-center whitespace-pre-wrap break-words max-w-full ${
+                          isActive
+                            ? "text-base sm:text-xl lg:text-2xl font-medium text-sky-300"
+                            : absDist === 1
+                            ? "text-xs sm:text-base text-sky-300/75"
+                            : "text-xs sm:text-sm text-sky-400/55"
+                        }`}
+                      >
+                        {line.subLyric}
+                      </div>
+                    )}
                   </div>
                 );
               })}

@@ -28,7 +28,7 @@ import {
   ArrowLeft,
 } from "lucide-react";
 import type { ChordEvent, MediaType, Song, StrumPatternId } from "@/types/studio";
-import { parseChordSheet } from "@/lib/chord-parser";
+import { mergeSubLyricsIntoChordText, parseChordSheet } from "@/lib/chord-parser";
 import { STRUM_PATTERNS } from "@/lib/strum-patterns";
 import { useAuth } from "@/lib/auth-context";
 import {
@@ -180,6 +180,8 @@ export function SongManagerClient() {
   const [saving, setSaving] = useState(false);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
+  const [subLyricOpen, setSubLyricOpen] = useState(false);
+  const [subLyricDraft, setSubLyricDraft] = useState("");
   const ocrInputRef = React.useRef<HTMLInputElement | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"step1" | "step2" | "step3" | "tuner">("step1");
@@ -1557,11 +1559,82 @@ export function SongManagerClient() {
                               </button>
                             </>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => setSubLyricOpen((v) => !v)}
+                            className={`cursor-pointer inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                              subLyricOpen
+                                ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                                : "border-white/15 bg-[#181b21] text-zinc-300 hover:border-sky-400/50 hover:text-sky-200"
+                            }`}
+                            title="วางเนื้อคำอ่านภาษาไทย/แปลภาษาที่ 2 เพื่อซ้อนใต้บรรทัดเนื้อเพลงเดิม (หรือพิมพ์ || นำหน้าบรรทัดเองได้เลย)"
+                          >
+                            ซ้อนคำอ่าน/แปล
+                          </button>
                           <span className="font-mono text-xs text-amber-400 tabular-nums">
                             {parsed.chordEvents.length} events
                           </span>
                         </div>
                       </div>
+                      {subLyricOpen && (
+                        <div className="rounded-xl border border-sky-500/35 bg-sky-500/[0.06] p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-sky-200">
+                              วางเนื้อคำอ่าน/แปล (รองรับหัวท่อน เช่น Verse 1, Chorus 1 — ระบบจะแทรกเป็นบรรทัด || ใต้เนื้อเดิมโดยไม่กระทบเวลาซิงก์)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setSubLyricOpen(false)}
+                              className="cursor-pointer text-zinc-400 hover:text-white"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <textarea
+                            rows={6}
+                            value={subLyricDraft}
+                            onChange={(e) => setSubLyricDraft(e.target.value)}
+                            placeholder={"Verse 1\nเน ฮอนโต วะ ดาเระโมะ\nเน ไอเซไน โตะ อิวาเระเตะ\nChorus 1\nโคโคโระ คาระ คิมิ นิ ทสึทาเอไต"}
+                            className="w-full rounded-lg border border-white/10 bg-[#0b0d12] p-2.5 font-mono text-xs text-stone-100 focus:border-sky-400 focus:outline-none"
+                          />
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cleaned = rawChordText
+                                  .replace(/\r\n/g, "\n")
+                                  .split("\n")
+                                  .filter((l) => !l.trim().startsWith("||"))
+                                  .join("\n");
+                                setRawChordText(cleaned);
+                                setStatusMsg("ล้างบรรทัดคำอ่าน (||) ออกแล้ว");
+                              }}
+                              className="cursor-pointer rounded-md border border-white/10 bg-[#181b21] px-2.5 py-1 text-[11px] text-zinc-300 hover:text-white"
+                            >
+                              ล้างคำอ่านเดิม
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!subLyricDraft.trim()}
+                              onClick={() => {
+                                const { merged, matchedLines } = mergeSubLyricsIntoChordText(
+                                  rawChordText,
+                                  subLyricDraft
+                                );
+                                setRawChordText(merged);
+                                setSubLyricOpen(false);
+                                setSubLyricDraft("");
+                                setStatusMsg(
+                                  `ซ้อนคำอ่านเข้าเนื้อเพลงแล้ว ${matchedLines} บรรทัด (กด บันทึกเพลง เพื่อเซฟ)`
+                                );
+                              }}
+                              className="cursor-pointer rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
+                            >
+                              ซ้อนเข้าเนื้อเพลง
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <textarea
                         rows={14}
                         value={rawChordText}
@@ -1598,25 +1671,29 @@ export function SongManagerClient() {
                               [{line.sectionLabel}]
                             </div>
                           ) : (
-                            <div
-                              key={line.lineIndex}
-                              className="flex flex-wrap items-end gap-x-1 gap-y-1 leading-snug"
-                            >
-                              {line.segments.map((seg) => (
-                                <span
-                                  key={`${line.lineIndex}-${seg.segmentIndex}`}
-                                  className="inline-flex flex-col"
-                                >
-                                  {seg.chord && (
-                                    <span className="font-mono text-xs font-bold text-amber-400">
-                                      {seg.chord}
+                            <div key={line.lineIndex} className="space-y-0.5">
+                              <div className="flex flex-wrap items-end gap-x-1 gap-y-1 leading-snug">
+                                {line.segments.map((seg) => (
+                                  <span
+                                    key={`${line.lineIndex}-${seg.segmentIndex}`}
+                                    className="inline-flex flex-col"
+                                  >
+                                    {seg.chord && (
+                                      <span className="font-mono text-xs font-bold text-amber-400">
+                                        {seg.chord}
+                                      </span>
+                                    )}
+                                    <span className="text-stone-100 whitespace-pre">
+                                      {seg.lyric || " "}
                                     </span>
-                                  )}
-                                  <span className="text-stone-100 whitespace-pre">
-                                    {seg.lyric || " "}
                                   </span>
-                                </span>
-                              ))}
+                                ))}
+                              </div>
+                              {line.subLyric && (
+                                <div className="text-xs text-sky-300/90">
+                                  {line.subLyric}
+                                </div>
+                              )}
                             </div>
                           )
                         )}
