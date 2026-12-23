@@ -68,6 +68,12 @@ export const STRUM_PATTERNS: Record<StrumPatternId, StrumPattern> = {
     description: "↓  ↓  ×  •  ↓  ↓  ×  •",
     steps: ["D", "D", "M", "-", "D", "D", "M", "-"],
   },
+  groove: {
+    id: "groove",
+    label: "ลง ลง ขึ้น (วนธรรมชาติ)",
+    description: "↓  •  ↓  ↑  •  ↓  ↓  ↑",
+    steps: ["D", "-", "D", "U", "-", "D", "D", "U"],
+  },
 };
 
 export function getStrumPattern(id: string): StrumPattern {

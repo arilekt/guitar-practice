@@ -8,7 +8,8 @@ export type StrumPatternId =
   | "fingerpick"
   | "single"
   | "chuck"
-  | "staccato";
+  | "staccato"
+  | "groove";
 
 export interface ChordEvent {
   id: string;

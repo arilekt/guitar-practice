@@ -493,7 +493,10 @@ export async function playGuitarString(
 }
 
 /**
- * Strums a full chord either downstroke (string 6 -> 1) or upstroke (string 1 -> 6).
+ * Strums a chord realistically:
+ * - Downstroke ("down"): sweeps full 5-6 unmuted strings (bass -> treble) with natural rake.
+ * - Upstroke ("up"): brushes only the top 3-4 treble strings (e, B, G, D) briskly and lightly,
+ *   matching real guitarist wrist mechanics instead of heavy bass-string upstrokes.
  */
 export async function strumChord(
   chord: ChordDefinition,
@@ -502,18 +505,89 @@ export async function strumChord(
   settings: Partial<GuitarSynthSettings> = {}
 ): Promise<void> {
   await unlockAudioContext();
-  const order = direction === "down" ? [0, 1, 2, 3, 4, 5] : [5, 4, 3, 2, 1, 0];
-  let delaySec = 0;
 
-  for (const s of order) {
+  // Real upstrokes brush only the highest 3-4 playable strings (e, B, G, D)
+  let order: number[];
+  if (direction === "down") {
+    order = [0, 1, 2, 3, 4, 5].filter((s) => chord.frets[s] >= 0);
+  } else {
+    const playableHighToLow = [5, 4, 3, 2, 1, 0].filter((s) => chord.frets[s] >= 0);
+    order = playableHighToLow.slice(0, Math.min(4, Math.max(3, playableHighToLow.length)));
+  }
+
+  let delaySec = 0;
+  const stepSec = direction === "down" ? 0.02 : 0.013;
+
+  for (let i = 0; i < order.length; i++) {
+    const s = order[i];
     const fret = chord.frets[s];
-    if (fret < 0) continue;
-    const velocity = direction === "down" ? 0.78 - s * 0.03 : 0.68 - (5 - s) * 0.03;
+    const velocity =
+      direction === "down"
+        ? Math.max(0.55, 0.8 - i * 0.035)
+        : Math.max(0.42, 0.6 - i * 0.045);
     void playGuitarString(s, fret, delaySec, velocity, settings);
     if (onStringPluck) {
       const capturedDelay = delaySec * 1000;
       setTimeout(() => onStringPluck(s), capturedDelay);
     }
-    delaySec += 0.024;
+    delaySec += stepSec;
   }
+}
+
+/**
+ * Plays a realistic percussive guitar chuck / palm-mute string slap ("ตบสายหยุดเสียง")
+ * using a short bandpass-filtered pick-scratch transient + muted low-body thump.
+ */
+export async function playChuckMute(
+  settings: Partial<GuitarSynthSettings> = {}
+): Promise<void> {
+  const volume = settings.volume ?? DEFAULT_SETTINGS.volume;
+  if (volume <= 0.001) return;
+
+  const ctx = await unlockAudioContext();
+  const now = ctx.currentTime;
+  const fx = resolveEffects(settings);
+  const bus = getSharedAmpBus(ctx);
+  applyAmpEffects(bus, fx, volume, now);
+
+  // 1. Crisp muted string scratch (55ms filtered noise)
+  const dur = 0.055;
+  const bufLen = Math.floor(ctx.sampleRate * dur);
+  const noiseBuf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+  const data = noiseBuf.getChannelData(0);
+  for (let i = 0; i < bufLen; i++) {
+    data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / bufLen, 2.2);
+  }
+
+  const noise = ctx.createBufferSource();
+  noise.buffer = noiseBuf;
+  const bp = ctx.createBiquadFilter();
+  bp.type = "bandpass";
+  bp.frequency.setValueAtTime(1650, now);
+  bp.Q.setValueAtTime(1.4, now);
+
+  const noiseGain = ctx.createGain();
+  noiseGain.gain.setValueAtTime(0.42 * volume, now);
+  noiseGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+  noise.connect(bp);
+  bp.connect(noiseGain);
+  noiseGain.connect(bus.input);
+  noise.start(now);
+  noise.stop(now + dur);
+
+  // 2. Subtle muted body thump (110Hz -> 65Hz)
+  const osc = ctx.createOscillator();
+  osc.type = "triangle";
+  osc.frequency.setValueAtTime(115, now);
+  osc.frequency.exponentialRampToValueAtTime(60, now + 0.045);
+
+  const thumpGain = ctx.createGain();
+  thumpGain.gain.setValueAtTime(0.28 * volume, now);
+  thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+
+  osc.connect(thumpGain);
+  thumpGain.connect(bus.input);
+  osc.start(now);
+  osc.stop(now + 0.055);
 }

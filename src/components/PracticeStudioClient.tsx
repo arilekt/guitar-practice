@@ -45,6 +45,7 @@ import {
   type WaveformData,
 } from "@/lib/audio/backing-engine";
 import {
+  playChuckMute,
   playGuitarString,
   preloadGuitarSamples,
   strumChord,
@@ -443,6 +444,16 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             } else if (stroke === "M") {
               // Chuck / Mute stroke ("ตบสายหยุดเสียง")
               setSweepState((prev) => ({ dir: "mute", key: prev.key + 1 }));
+              const soloActiveNow =
+                cfg.trackMode === "solo" ||
+                (cfg.trackMode === "auto" && lastTabIdxRef.current >= 0);
+              if (cfg.enabled && !soloActiveNow) {
+                void playChuckMute({
+                  tone: cfg.tone,
+                  effects: cfg.effects,
+                  volume: cfg.volume,
+                });
+              }
             } else {
               // Rest beat: dim the up/down indicator instead of leaving the previous arrow stuck lit
               setSweepState((prev) => ({ dir: null, key: prev.key }));
@@ -728,12 +739,19 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const handleAutoSyncInStudio = async () => {
     const blob = backingBlobRef.current;
     if (!blob || autoSyncing || events.length === 0) return;
+    // Pause playback cleanly before heavy FFT/Viterbi work so playback never freezes/stalls
+    const wasPlaying = isPlaying;
+    if (wasPlaying) {
+      pausePlayback();
+    }
     setAutoSyncing(true);
     setAutoSyncBadge("กำลังวิเคราะห์เสียง...");
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 30));
     try {
       setPrevEventsBeforeAutoSync(events.map((e) => ({ ...e })));
       const result = await autoAlignChordsFromBlob(blob, events, song.bpm, parsed.lines);
+      lastEventIdxRef.current = -1;
+      lastGlobalStepRef.current = -1;
       setSyncedEventsOverride(result.events);
       setStrumPatternId(result.detectedStrumPatternId);
       setSectionStrums(result.detectedSectionStrums);
