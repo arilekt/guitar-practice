@@ -65,17 +65,17 @@ function gmProgramToSoundfontName(program: number | undefined, role: BandScoreNo
 function getRoleMixGain(role: BandScoreNote["role"]): number {
   switch (role) {
     case "lead":
-      return 0.44; // Single-note lead cuts clearly above rhythm
+      return 0.75;
     case "rhythm":
-      return 0.28; // 6-string chords sum ~3x; keep clean headroom so OS limiter never ducks
+      return 0.55;
     case "bass":
-      return 0.40;
+      return 0.68;
     case "drums":
-      return 0.38;
+      return 0.62;
     case "vocals":
-      return 0.30;
+      return 0.55;
     default:
-      return 0.32;
+      return 0.58;
   }
 }
 
@@ -159,7 +159,7 @@ export class BandScorePlayer {
   setVolume(vol: number) {
     this.masterVolume = Math.max(0, Math.min(2.0, vol));
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(this.masterVolume * 0.95, this.ctx.currentTime, 0.02);
+      this.masterGain.gain.setTargetAtTime(this.masterVolume * 1.15, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -188,7 +188,7 @@ export class BandScorePlayer {
       // Pure linear gain + 35Hz sub-rumble filter: keeps full-band sum cleanly below 0 dBFS
       // so Windows/Chrome OS limiter NEVER pumps or ducks the guitars when drums hit!
       const gain = ctx.createGain();
-      gain.gain.value = this.masterVolume * 0.95;
+      gain.gain.value = this.masterVolume * 1.15;
       const dcFilter = ctx.createBiquadFilter();
       dcFilter.type = "highpass";
       dcFilter.frequency.value = 35;
@@ -266,7 +266,7 @@ export class BandScorePlayer {
               try {
                 const dm = new DrumMachine(ctx, {
                   instrument: "LM-2",
-                  volume: 92,
+                  volume: 110,
                   destination: gain,
                 });
                 await dm.load;
@@ -284,7 +284,7 @@ export class BandScorePlayer {
                   const sf = await new Soundfont(ctx, {
                     instrument: instName,
                     kit: "FluidR3_GM",
-                    volume: 105,
+                    volume: 127,
                     extraGain: 1.0,
                     destination: gain,
                   }).load;
@@ -399,8 +399,8 @@ export class BandScorePlayer {
 
         for (let s = 0; s < chordBatch.length; s++) {
           const cn = chordBatch[s];
-          const taper = Math.max(0.8, 1 - s * 0.03);
-          const vel = Math.round(Math.max(35, Math.min(110, cn.velocity * 105 * taper)));
+          const taper = Math.max(0.82, 1 - s * 0.03);
+          const vel = Math.round(Math.max(85, Math.min(125, Math.sqrt(Math.max(0.2, cn.velocity)) * 120 * taper)));
           try {
             inst.start({
               note: cn.midi,
@@ -425,7 +425,7 @@ export class BandScorePlayer {
 
       if (n.role === "drums") {
         if (ch.drumKit) {
-          const vel = Math.round(Math.max(30, Math.min(108, n.velocity * 100)));
+          const vel = Math.round(Math.max(75, Math.min(122, Math.sqrt(Math.max(0.2, n.velocity)) * 116)));
           try {
             ch.drumKit.start({
               note: mapDrumMidiToPad(n.midi),
@@ -442,7 +442,7 @@ export class BandScorePlayer {
       const inst = ch.instruments.get(gmProgramToSoundfontName(n.program, n.role));
       if (!inst) continue;
 
-      const vel = Math.round(Math.max(35, Math.min(112, n.velocity * 105)));
+      const vel = Math.round(Math.max(85, Math.min(125, Math.sqrt(Math.max(0.2, n.velocity)) * 122)));
       try {
         inst.start({
           note: n.midi,
