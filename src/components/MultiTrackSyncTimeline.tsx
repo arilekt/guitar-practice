@@ -637,17 +637,17 @@ export function MultiTrackSyncTimeline({
       const x = (shiftedMs / totalAxisMs) * w;
       const nw = Math.max(1.5, Math.min(28, (n.durationMs / totalAxisMs) * w));
       if (n.role === "rhythm") {
-        ctx.fillStyle = "rgba(167, 139, 250, 0.88)";
-        ctx.fillRect(x, 30, nw, 10);
+        ctx.fillStyle = "rgba(167, 139, 250, 0.9)";
+        ctx.fillRect(x, 34, nw, 18);
       } else if (n.role === "lead") {
         ctx.fillStyle = "rgba(56, 189, 248, 0.92)";
-        ctx.fillRect(x, 42, nw, 8);
+        ctx.fillRect(x, 56, nw, 16);
       } else if (n.role === "bass") {
-        ctx.fillStyle = "rgba(52, 211, 153, 0.7)";
-        ctx.fillRect(x, 52, nw, 6);
+        ctx.fillStyle = "rgba(52, 211, 153, 0.78)";
+        ctx.fillRect(x, 76, nw, 12);
       } else if (n.role === "drums") {
-        ctx.fillStyle = "rgba(251, 191, 36, 0.65)";
-        ctx.fillRect(x, 60, 1.8, 7);
+        ctx.fillStyle = "rgba(251, 191, 36, 0.75)";
+        ctx.fillRect(x, 92, 2.2, 13);
       }
     }
   }, [midiNotes, midiOffsetMs, totalAxisMs, zoom]);
@@ -1145,7 +1145,7 @@ export function MultiTrackSyncTimeline({
           {midiNotes.length > 0 && (
             <div
               onClick={handleRulerOrWaveClick}
-              className="relative h-[74px] cursor-pointer border-b border-violet-500/35 bg-[#0d0e1a]"
+              className="relative h-[112px] cursor-pointer border-b border-violet-500/35 bg-[#0d0e1a]"
             >
               <div
                 onPointerDown={(e) => e.stopPropagation()}
