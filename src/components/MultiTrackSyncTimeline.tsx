@@ -1016,26 +1016,26 @@ export function MultiTrackSyncTimeline({
           {/* 0. Shared Time Ruler */}
           <div
             onClick={handleRulerOrWaveClick}
-            className="relative h-6 cursor-pointer border-b border-white/[0.08] bg-[#12151d] font-mono text-[10px] text-zinc-400"
+            className="relative h-7 cursor-pointer border-b border-white/[0.08] bg-[#12151d] font-mono text-[11px] text-zinc-400"
           >
             {rulerTicks.map((t) => (
               <div
                 key={t}
                 style={{ left: `${(t / totalAxisMs) * 100}%` }}
-                className="absolute top-0 bottom-0 border-l border-white/15 pl-1 pt-0.5 tabular-nums"
+                className="absolute top-0 bottom-0 border-l border-white/15 pl-1 pt-1 tabular-nums"
               >
                 {formatShort(t)}
               </div>
             ))}
           </div>
 
-          {/* TRACK 1: MP3 Waveform (Master Axis) */}
+          {/* TRACK 1: MP3 Waveform (Master Axis — Expanded Large for Precision) */}
           <div
             onPointerDown={onDeleteWaveRange ? handleWavePointerDown : undefined}
             onClick={onDeleteWaveRange ? undefined : handleRulerOrWaveClick}
-            className="relative h-[62px] cursor-crosshair border-b border-white/[0.08] bg-[#0d1016]"
+            className="relative h-[108px] cursor-crosshair border-b border-white/[0.08] bg-[#0d1016]"
           >
-            <span className="pointer-events-none absolute left-2 top-1 z-20 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+            <span className="pointer-events-none absolute left-2 top-1.5 z-20 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
               1 · Wave MP3 (คลิกตั้งเวลา · ลากคลุมแล้วกด Delete เพื่อตัดออก)
             </span>
             <canvas ref={waveCanvasRef} className="h-full w-full block" />
@@ -1071,9 +1071,9 @@ export function MultiTrackSyncTimeline({
             )}
           </div>
 
-          {/* TRACK 2: Chords Track (Drag individual chords OR whole bar OR right-edge stretch) */}
-          <div className="relative h-[58px] border-b border-white/[0.08] bg-[#0b0e14]">
-            <span className="pointer-events-none absolute left-2 top-1 z-20 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+          {/* TRACK 2: Chords Track (Expanded Large + Timestamp when zoomed) */}
+          <div className="relative h-[82px] border-b border-white/[0.08] bg-[#0b0e14]">
+            <span className="pointer-events-none absolute left-2 top-1.5 z-20 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
               2 · คอร์ด ({chordEvents.length}) · ลากแต่ละคอร์ดชนเส้นเหลืองได้เลย
             </span>
 
@@ -1085,17 +1085,17 @@ export function MultiTrackSyncTimeline({
                     left: `${chordStartPct}%`,
                     width: `${chordSpanPct}%`,
                   }}
-                  className="pointer-events-none absolute top-6 bottom-1.5 rounded-md border border-sky-400/25 bg-sky-500/[0.08]"
+                  className="pointer-events-none absolute top-8 bottom-2 rounded-md border border-sky-400/25 bg-sky-500/[0.08]"
                 />
                 <div
                   onPointerDown={startStretchDrag}
                   style={{
-                    left: `calc(${chordStartPct + chordSpanPct}% - 12px)`,
+                    left: `calc(${chordStartPct + chordSpanPct}% - 14px)`,
                   }}
-                  className="absolute top-6 bottom-1.5 z-20 flex w-3 cursor-ew-resize items-center justify-center rounded-r bg-sky-400/50 hover:bg-sky-300 text-zinc-950"
+                  className="absolute top-8 bottom-2 z-20 flex w-3.5 cursor-ew-resize items-center justify-center rounded-r bg-sky-400/55 hover:bg-sky-300 text-zinc-950"
                   title="ดึงขอบขวาเพื่อยืด/หดความยาวคอร์ดและเนื้อเพลงให้พอดี MP3"
                 >
-                  <MoveHorizontal className="h-3 w-3" />
+                  <MoveHorizontal className="h-3.5 w-3.5" />
                 </div>
 
                 {/* Individually draggable chord items directly on master time axis */}
@@ -1117,18 +1117,23 @@ export function MultiTrackSyncTimeline({
                         )
                       }
                       style={{ left: `${leftPct}%` }}
-                      className={`cursor-grab active:cursor-grabbing absolute top-6 bottom-1.5 rounded border px-1 font-mono text-[10px] leading-none whitespace-nowrap transition-colors ${
+                      className={`cursor-grab active:cursor-grabbing absolute top-8 bottom-2 flex flex-col items-center justify-center rounded-md border px-2 font-mono text-xs leading-tight whitespace-nowrap transition-colors ${
                         isNow
-                          ? "z-20 border-emerald-400 bg-emerald-500/30 text-emerald-100 font-bold"
+                          ? "z-20 border-emerald-400 bg-emerald-500/35 text-white font-bold shadow-[0_0_10px_rgba(16,185,129,0.45)]"
                           : isCur
                           ? "z-10 border-amber-400 bg-amber-500/30 text-amber-100 font-bold"
-                          : "border-sky-400/40 bg-[#121a28]/90 text-sky-200 hover:border-sky-300 hover:bg-sky-500/25"
+                          : "border-sky-400/45 bg-[#121a28]/95 text-sky-200 hover:border-sky-300 hover:bg-sky-500/25"
                       }`}
                       title={`ลากซ้าย-ขวาเพื่อขยับคอร์ด #${idx + 1} (${ev.chord} @ ${formatTenths(
                         ev.timestampMs
                       )})`}
                     >
-                      {ev.chord}
+                      <span>{ev.chord}</span>
+                      {zoom >= 4 && (
+                        <span className="text-[9px] opacity-75 tabular-nums">
+                          {formatTenths(ev.timestampMs)}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -1136,9 +1141,9 @@ export function MultiTrackSyncTimeline({
             )}
           </div>
 
-          {/* TRACK 3: Lyrics Track (Each lyric block individually draggable directly to the playhead!) */}
-          <div className="relative h-[58px] bg-[#0a0d12]">
-            <span className="pointer-events-none absolute left-2 top-1 z-20 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+          {/* TRACK 3: Lyrics Track (Expanded Large + Readable Thai Lyrics) */}
+          <div className="relative h-[80px] bg-[#0a0d12]">
+            <span className="pointer-events-none absolute left-2 top-1.5 z-20 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
               3 · เนื้อเพลง ({lyricBlocks.length} ท่อน) · จับกรอบเนื้อร้องลากชนเส้นเหลืองได้เลย
             </span>
 
@@ -1165,12 +1170,12 @@ export function MultiTrackSyncTimeline({
                     )
                   }
                   style={{ left: `${leftPct}%`, width: `${blockW}%` }}
-                  className={`cursor-grab active:cursor-grabbing absolute top-6 bottom-1.5 overflow-hidden rounded border px-1.5 text-left text-[10px] truncate transition-colors ${
+                  className={`cursor-grab active:cursor-grabbing absolute top-8 bottom-2 overflow-hidden rounded-md border px-2 text-left text-xs truncate transition-colors ${
                     isActive
-                      ? "z-20 border-emerald-400 bg-emerald-500/35 text-white font-semibold"
+                      ? "z-20 border-emerald-400 bg-emerald-500/35 text-white font-semibold shadow-[0_0_10px_rgba(16,185,129,0.4)]"
                       : isCursorBlock
                       ? "z-10 border-amber-400 bg-amber-500/25 text-amber-100 font-medium"
-                      : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200/85 hover:border-emerald-300 hover:bg-emerald-500/20"
+                      : "border-emerald-500/35 bg-emerald-500/12 text-emerald-200/90 hover:border-emerald-300 hover:bg-emerald-500/20"
                   }`}
                   title={`ลากซ้าย-ขวาเพื่อขยับท่อนนี้ (${formatTenths(b.startMs)}) — ${b.text}`}
                 >
