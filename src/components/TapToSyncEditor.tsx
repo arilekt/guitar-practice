@@ -164,7 +164,8 @@ export function TapToSyncEditor({
   const [showBottomLyricList, setShowBottomLyricList] = useState(false);
   const [midiMiniNotes, setMidiMiniNotes] = useState<BandScoreNote[]>([]);
   const [xmlRhythmChords, setXmlRhythmChords] = useState<XmlChordChange[]>([]);
-  const [audioSource, setAudioSource] = useState<"mp3" | "midi">("mp3");
+  const [mp3AudioEnabled, setMp3AudioEnabled] = useState(true);
+  const [midiAudioEnabled, setMidiAudioEnabled] = useState(false);
   const [lyricOffsetMs, setLyricOffsetMs] = useState<number>(() => {
     if (typeof window === "undefined") return 0;
     const saved = window.localStorage.getItem(`guitar-studio-lyric-offset-${songId}`);
@@ -253,21 +254,19 @@ export function TapToSyncEditor({
     };
   }, [songId]);
 
-  // Sync MP3 vs MIDI audio source playback in Edit Sync (respecting midiOffsetMs)
+  // Sync independent MIDI audio toggle in Edit Sync (can play alongside MP3 to compare sync!)
   useEffect(() => {
     const bp = midiPlayerRef.current;
     if (!bp || midiMiniNotes.length === 0) return;
     bp.setPlaybackRate(playbackRate);
     bp.setVolume(backingVolume);
-    if (isPlaying && audioSource === "midi") {
-      engineRef.current?.setBackingVolume(0);
+    if (isPlaying && midiAudioEnabled) {
       void bp.play(currentMs - midiOffsetMs, playbackRate);
     } else {
       bp.pause();
-      engineRef.current?.setBackingVolume(backingVolume);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, audioSource, playbackRate, backingVolume, midiMiniNotes.length, midiOffsetMs]);
+  }, [isPlaying, midiAudioEnabled, playbackRate, backingVolume, midiMiniNotes.length, midiOffsetMs]);
   const prevWaveBackupRef = useRef<{ blob: Blob; waveform: WaveformData | null } | null>(null);
 
   const lastStrummedEventIdRef = useRef<string | null>(null);
@@ -423,8 +422,8 @@ export function TapToSyncEditor({
   }, [vocalCut, lowCutHz]);
 
   useEffect(() => {
-    engineRef.current?.setBackingVolume(backingVolume);
-  }, [backingVolume]);
+    engineRef.current?.setBackingVolume(mp3AudioEnabled ? backingVolume : 0);
+  }, [backingVolume, mp3AudioEnabled]);
 
   useEffect(() => {
     engineRef.current?.setPlaybackRate(playbackRate);
@@ -1422,8 +1421,18 @@ export function TapToSyncEditor({
         midiNotes={midiMiniNotes}
         midiOffsetMs={midiOffsetMs}
         onMidiOffsetChange={handleMidiOffsetChange}
-        audioSource={audioSource}
-        onAudioSourceChange={setAudioSource}
+        mp3AudioEnabled={mp3AudioEnabled}
+        onToggleMp3Audio={() => setMp3AudioEnabled((v) => !v)}
+        midiAudioEnabled={midiAudioEnabled}
+        onToggleMidiAudio={() => setMidiAudioEnabled((v) => !v)}
+        chordAudioEnabled={guideEnabled}
+        onToggleChordAudio={() => {
+          setGuideEnabled((prev) => {
+            const next = !prev;
+            if (next) void unlockAudioContext().then(() => preloadGuitarSamples());
+            return next;
+          });
+        }}
         onDeleteWaveRange={
           backingBlob && onBackingBlobReplaced
             ? (startMs, endMs) => void handleDeleteWaveRange(startMs, endMs)

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Magnet, MoveHorizontal, Pin, PinOff, Sparkles, Wand2 } from "lucide-react";
+import { Loader2, Magnet, MoveHorizontal, Pin, PinOff, Sparkles, Volume2, VolumeX, Wand2 } from "lucide-react";
 import type { ChordEvent, ParsedLine } from "@/types/studio";
 import type { SectionAnchorDescriptor } from "@/lib/ai-chord-helper";
 
@@ -33,8 +33,12 @@ interface MultiTrackSyncTimelineProps {
   midiNotes?: Array<{ timeMs: number; durationMs: number; role: string }>;
   midiOffsetMs?: number;
   onMidiOffsetChange?: (nextMs: number) => void;
-  audioSource?: "mp3" | "midi";
-  onAudioSourceChange?: (src: "mp3" | "midi") => void;
+  mp3AudioEnabled?: boolean;
+  onToggleMp3Audio?: () => void;
+  midiAudioEnabled?: boolean;
+  onToggleMidiAudio?: () => void;
+  chordAudioEnabled?: boolean;
+  onToggleChordAudio?: () => void;
   onAiDetectSectionPins?: (
     sections: SectionAnchorDescriptor[]
   ) => Promise<{ anchors: Record<string, number>; summary: string } | null>;
@@ -114,8 +118,12 @@ export function MultiTrackSyncTimeline({
   midiNotes = [],
   midiOffsetMs = 0,
   onMidiOffsetChange,
-  audioSource = "mp3",
-  onAudioSourceChange,
+  mp3AudioEnabled = true,
+  onToggleMp3Audio,
+  midiAudioEnabled = false,
+  onToggleMidiAudio,
+  chordAudioEnabled = true,
+  onToggleChordAudio,
   onAiDetectSectionPins,
   aiPinning = false,
 }: MultiTrackSyncTimelineProps) {
@@ -1076,38 +1084,28 @@ export function MultiTrackSyncTimeline({
             onClick={onDeleteWaveRange ? undefined : handleRulerOrWaveClick}
             className="relative h-[108px] cursor-crosshair border-b border-white/[0.08] bg-[#0d1016]"
           >
-            <div className="sticky left-2 top-1.5 z-20 inline-flex items-center gap-2 rounded bg-black/75 px-2 py-0.5 text-[11px]">
+            <div className="sticky left-2 top-1.5 z-20 inline-flex items-center gap-2 rounded bg-black/80 px-2 py-0.5 text-[11px]">
               <span className="pointer-events-none font-mono font-semibold text-amber-300">
                 1 · Wave MP3 (Base · คลิกตั้งเวลา · ลากคลุม Delete เพื่อตัด)
               </span>
-              {midiNotes.length > 0 && onAudioSourceChange && (
-                <div
+              {onToggleMp3Audio && (
+                <button
+                  type="button"
                   onPointerDown={(e) => e.stopPropagation()}
-                  className="inline-flex items-center rounded border border-white/15 bg-[#12151d] p-0.5 font-sans text-[10px]"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleMp3Audio();
+                  }}
+                  className={`cursor-pointer inline-flex items-center gap-1 rounded border px-2 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
+                    mp3AudioEnabled
+                      ? "border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                      : "border-white/15 bg-[#161920] text-zinc-400 hover:text-white"
+                  }`}
+                  title={mp3AudioEnabled ? "ปิดเสียง Wave MP3" : "เปิดเสียง Wave MP3"}
                 >
-                  <button
-                    type="button"
-                    onClick={() => onAudioSourceChange("mp3")}
-                    className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
-                      audioSource === "mp3"
-                        ? "bg-amber-500 text-zinc-950"
-                        : "text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    เสียง MP3
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onAudioSourceChange("midi")}
-                    className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
-                      audioSource === "midi"
-                        ? "bg-violet-500 text-white"
-                        : "text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    เสียง MIDI
-                  </button>
-                </div>
+                  {mp3AudioEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                  {mp3AudioEnabled ? "เสียง: เปิด" : "เสียง: ปิด"}
+                </button>
               )}
             </div>
             <canvas ref={waveCanvasRef} className="h-full w-full block" />
@@ -1157,6 +1155,21 @@ export function MultiTrackSyncTimeline({
                 <span className="font-mono font-bold text-violet-300">
                   MIDI / TAB ({midiNotes.length})
                 </span>
+                {onToggleMidiAudio && (
+                  <button
+                    type="button"
+                    onClick={onToggleMidiAudio}
+                    className={`cursor-pointer inline-flex items-center gap-1 rounded border px-2 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
+                      midiAudioEnabled
+                        ? "border-violet-400/70 bg-violet-500/30 text-violet-100 hover:bg-violet-500/40"
+                        : "border-white/15 bg-[#161920] text-zinc-400 hover:text-white"
+                    }`}
+                    title={midiAudioEnabled ? "ปิดเสียง MIDI" : "เปิดเสียง MIDI (เปิดพร้อม MP3 เพื่อเทียบจังหวะได้)"}
+                  >
+                    {midiAudioEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                    {midiAudioEnabled ? "เสียง: เปิด" : "เสียง: ปิด"}
+                  </button>
+                )}
                 <span className="rounded bg-[#0b0c0e] px-1.5 py-0.5 font-mono font-semibold text-amber-300 tabular-nums">
                   {midiOffsetMs >= 0 ? "+" : ""}
                   {(midiOffsetMs / 1000).toFixed(2)}s
@@ -1218,6 +1231,21 @@ export function MultiTrackSyncTimeline({
               <span className="font-mono font-bold text-emerald-300">
                 2 · คอร์ด ({chordEvents.length})
               </span>
+              {onToggleChordAudio && (
+                <button
+                  type="button"
+                  onClick={onToggleChordAudio}
+                  className={`cursor-pointer inline-flex items-center gap-1 rounded border px-2 py-0.5 font-sans text-[10px] font-semibold transition-colors ${
+                    chordAudioEnabled
+                      ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35"
+                      : "border-white/15 bg-[#161920] text-zinc-400 hover:text-white"
+                  }`}
+                  title={chordAudioEnabled ? "ปิดเสียงกีตาร์ไกด์ (คอร์ด)" : "เปิดเสียงกีตาร์ไกด์ (คอร์ด)"}
+                >
+                  {chordAudioEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                  {chordAudioEnabled ? "เสียง: เปิด" : "เสียง: ปิด"}
+                </button>
+              )}
               <div className="flex items-center rounded border border-white/10 bg-[#0b0d12] p-0.5 text-[10px]">
                 {(
                   [
