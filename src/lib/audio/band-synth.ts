@@ -65,17 +65,17 @@ function gmProgramToSoundfontName(program: number | undefined, role: BandScoreNo
 function getRoleMixGain(role: BandScoreNote["role"]): number {
   switch (role) {
     case "lead":
-      return 0.85;
+      return 0.44; // Single-note lead cuts clearly above rhythm
     case "rhythm":
-      return 0.82;
+      return 0.28; // 6-string chords sum ~3x; keep clean headroom so OS limiter never ducks
     case "bass":
-      return 0.78;
+      return 0.40;
     case "drums":
-      return 0.58; // Clean headroom so kick/snare never overpower guitars
+      return 0.38;
     case "vocals":
-      return 0.65;
+      return 0.30;
     default:
-      return 0.68;
+      return 0.32;
   }
 }
 
@@ -157,9 +157,9 @@ export class BandScorePlayer {
   }
 
   setVolume(vol: number) {
-    this.masterVolume = Math.max(0, Math.min(2.5, vol));
+    this.masterVolume = Math.max(0, Math.min(2.0, vol));
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(this.masterVolume * 1.35, this.ctx.currentTime, 0.02);
+      this.masterGain.gain.setTargetAtTime(this.masterVolume * 0.95, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -185,10 +185,16 @@ export class BandScorePlayer {
 
   private ensureMasterBus(ctx: AudioContext): GainNode {
     if (!this.masterGain) {
-      // Pure linear gain node: zero compressor pumping, zero waveshaper intermodulation!
+      // Pure linear gain + 35Hz sub-rumble filter: keeps full-band sum cleanly below 0 dBFS
+      // so Windows/Chrome OS limiter NEVER pumps or ducks the guitars when drums hit!
       const gain = ctx.createGain();
-      gain.gain.value = this.masterVolume * 1.35;
-      gain.connect(ctx.destination);
+      gain.gain.value = this.masterVolume * 0.95;
+      const dcFilter = ctx.createBiquadFilter();
+      dcFilter.type = "highpass";
+      dcFilter.frequency.value = 35;
+      dcFilter.Q.value = 0.7;
+      gain.connect(dcFilter);
+      dcFilter.connect(ctx.destination);
       this.masterGain = gain;
     }
     return this.masterGain;
@@ -260,7 +266,7 @@ export class BandScorePlayer {
               try {
                 const dm = new DrumMachine(ctx, {
                   instrument: "LM-2",
-                  volume: 112,
+                  volume: 92,
                   destination: gain,
                 });
                 await dm.load;
@@ -278,8 +284,8 @@ export class BandScorePlayer {
                   const sf = await new Soundfont(ctx, {
                     instrument: instName,
                     kit: "FluidR3_GM",
-                    volume: 127,
-                    extraGain: 2.0,
+                    volume: 105,
+                    extraGain: 1.0,
                     destination: gain,
                   }).load;
                   channel.instruments.set(instName, sf);
@@ -394,8 +400,7 @@ export class BandScorePlayer {
         for (let s = 0; s < chordBatch.length; s++) {
           const cn = chordBatch[s];
           const taper = Math.max(0.8, 1 - s * 0.03);
-          // Compensate for smplr's quadratic midiVelToGain (v^2 / 16129) using sqrt curve
-          const vel = Math.round(Math.max(60, Math.min(127, Math.sqrt(Math.max(0.15, cn.velocity)) * 124 * taper)));
+          const vel = Math.round(Math.max(35, Math.min(110, cn.velocity * 105 * taper)));
           try {
             inst.start({
               note: cn.midi,
@@ -420,7 +425,7 @@ export class BandScorePlayer {
 
       if (n.role === "drums") {
         if (ch.drumKit) {
-          const vel = Math.round(Math.max(55, Math.min(125, Math.sqrt(Math.max(0.15, n.velocity)) * 120)));
+          const vel = Math.round(Math.max(30, Math.min(108, n.velocity * 100)));
           try {
             ch.drumKit.start({
               note: mapDrumMidiToPad(n.midi),
@@ -437,8 +442,7 @@ export class BandScorePlayer {
       const inst = ch.instruments.get(gmProgramToSoundfontName(n.program, n.role));
       if (!inst) continue;
 
-      // Sqrt curve compensates for smplr's quadratic midiVelToGain so medium notes stay full & present
-      const vel = Math.round(Math.max(60, Math.min(127, Math.sqrt(Math.max(0.15, n.velocity)) * 124)));
+      const vel = Math.round(Math.max(35, Math.min(112, n.velocity * 105)));
       try {
         inst.start({
           note: n.midi,
