@@ -2,13 +2,16 @@ export type MediaType = "local-audio" | "local-video" | "youtube" | "none";
 
 export type StrumPatternId =
   | "pop"
+  | "island"
   | "ballad"
   | "folk"
   | "rock"
-  | "fingerpick"
-  | "single"
   | "chuck"
   | "staccato"
+  | "reggae"
+  | "down4"
+  | "single"
+  | "fingerpick"
   | "groove";
 
 export interface ChordEvent {
@@ -99,6 +102,10 @@ export interface LocalMediaAsset {
   backingTrackMime?: string;
   vocalStemBlob?: Blob;
   vocalStemName?: string;
+  musicXmlBlob?: Blob;
+  musicXmlName?: string;
+  midiBlob?: Blob;
+  midiName?: string;
   updatedAt: number;
 }
 

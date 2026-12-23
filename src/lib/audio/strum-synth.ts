@@ -23,6 +23,10 @@ export interface GuitarSynthSettings {
   /** Stackable pedalboard effects that can be combined freely (e.g. ["overdrive", "delay", "reverb"]) */
   effects?: GuitarEffect[];
   volume: number; // 0..1.5
+  /** Optional dynamic accent multiplier (0.4..1.15) for natural MIDI-like groove */
+  accent?: number;
+  /** Gently choke ringing notes from previous chord/strum */
+  chokePrevious?: boolean;
 }
 
 const DEFAULT_SETTINGS: Required<Pick<GuitarSynthSettings, "tone" | "volume">> & {
@@ -81,6 +85,28 @@ interface LoadedSampler {
 }
 
 const samplerCache = new Map<SfInstrumentName, LoadedSampler>();
+const activeVoiceStops: Array<() => void> = [];
+
+function registerVoiceStop(fn: () => void): void {
+  activeVoiceStops.push(fn);
+  if (activeVoiceStops.length > 36) {
+    activeVoiceStops.splice(0, activeVoiceStops.length - 36);
+  }
+}
+
+/**
+ * Immediately damps/chokes all ringing guitar notes (used on chord change or palm-mute "× ตบสาย").
+ */
+export function chokeRingingGuitarStrings(): void {
+  while (activeVoiceStops.length > 0) {
+    const stopFn = activeVoiceStops.pop();
+    try {
+      stopFn?.();
+    } catch {
+      // ignore already-stopped voices
+    }
+  }
+}
 let sfStorage: CacheStorage | null = null;
 
 function getSfStorage(): CacheStorage | undefined {
@@ -478,25 +504,35 @@ export async function playGuitarString(
 
   if (loaded.ready) {
     const midi = OPEN_STRING_MIDI[stringIndex] + fret;
-    const vel127 = Math.max(20, Math.min(127, Math.round(velocity * 127)));
-    loaded.sf.start({
+    const accent = settings.accent ?? 1;
+    const vel127 = Math.max(20, Math.min(127, Math.round(velocity * accent * 127)));
+    const stopHandle = loaded.sf.start({
       note: midi,
       time: now,
       velocity: vel127,
-      duration: fx.has("overdrive") ? 2.4 : 1.9,
+      duration: fx.has("overdrive") ? 2.1 : 1.7,
     });
+    if (typeof stopHandle === "function") {
+      registerVoiceStop(() => {
+        try {
+          stopHandle(ctx.currentTime + 0.015);
+        } catch {
+          // ignore
+        }
+      });
+    }
     return;
   }
 
   // Seamless fallback while SoundFont downloads on first load
-  playFallbackOscillator(ctx, bus, stringIndex, fret, now, velocity, tone, fx);
+  playFallbackOscillator(ctx, bus, stringIndex, fret, now, velocity * (settings.accent ?? 1), tone, fx);
 }
 
 /**
  * Strums a chord realistically:
- * - Downstroke ("down"): sweeps full 5-6 unmuted strings (bass -> treble) with natural rake.
- * - Upstroke ("up"): brushes only the top 3-4 treble strings (e, B, G, D) briskly and lightly,
- *   matching real guitarist wrist mechanics instead of heavy bass-string upstrokes.
+ * - Downstroke ("down"): sweeps full 5-6 unmuted strings (bass -> treble) with natural rake + micro-humanize.
+ * - Upstroke ("up"): brushes only the top 3-4 treble strings (e, B, G, D) briskly and lightly.
+ * - Chokes previous chord's ringing strings when `settings.chokePrevious` is true.
  */
 export async function strumChord(
   chord: ChordDefinition,
@@ -505,6 +541,9 @@ export async function strumChord(
   settings: Partial<GuitarSynthSettings> = {}
 ): Promise<void> {
   await unlockAudioContext();
+  if (settings.chokePrevious) {
+    chokeRingingGuitarStrings();
+  }
 
   // Real upstrokes brush only the highest 3-4 playable strings (e, B, G, D)
   let order: number[];
@@ -516,31 +555,35 @@ export async function strumChord(
   }
 
   let delaySec = 0;
-  const stepSec = direction === "down" ? 0.02 : 0.013;
+  const baseStepSec = direction === "down" ? 0.019 : 0.012;
 
   for (let i = 0; i < order.length; i++) {
     const s = order[i];
     const fret = chord.frets[s];
+    const humanJitter = (Math.random() - 0.5) * 0.004; // ±2ms natural pick variance
     const velocity =
       direction === "down"
-        ? Math.max(0.55, 0.8 - i * 0.035)
-        : Math.max(0.42, 0.6 - i * 0.045);
-    void playGuitarString(s, fret, delaySec, velocity, settings);
+        ? Math.max(0.55, 0.82 - i * 0.035)
+        : Math.max(0.42, 0.58 - i * 0.045);
+    void playGuitarString(s, fret, Math.max(0, delaySec + humanJitter), velocity, settings);
     if (onStringPluck) {
       const capturedDelay = delaySec * 1000;
       setTimeout(() => onStringPluck(s), capturedDelay);
     }
-    delaySec += stepSec;
+    delaySec += baseStepSec;
   }
 }
 
 /**
  * Plays a realistic percussive guitar chuck / palm-mute string slap ("ตบสายหยุดเสียง")
- * using a short bandpass-filtered pick-scratch transient + muted low-body thump.
+ * AND immediately chokes/damps any ringing chord strings so the silence feels crisp & real.
  */
 export async function playChuckMute(
   settings: Partial<GuitarSynthSettings> = {}
 ): Promise<void> {
+  // Immediately choke ringing strings like a real palm slap!
+  chokeRingingGuitarStrings();
+
   const volume = settings.volume ?? DEFAULT_SETTINGS.volume;
   if (volume <= 0.001) return;
 
@@ -590,4 +633,68 @@ export async function playChuckMute(
   thumpGain.connect(bus.input);
   osc.start(now);
   osc.stop(now + 0.055);
+}
+
+/**
+ * Plucks a single fingerpicking step on the given chord:
+ * - "B": lowest unmuted bass string of the chord (6th E, 5th A, or 4th D)
+ * - "3" | "2" | "1": treble strings G(3), B(4), e(5)
+ * - "P": pinch bass + high treble strings simultaneously
+ * Returns the primary plucked stringIndex (0..5) for visual highlight.
+ */
+export async function pluckFingerpickStep(
+  chord: ChordDefinition,
+  step: "B" | "3" | "2" | "1" | "P" | "-",
+  settings: Partial<GuitarSynthSettings> = {}
+): Promise<number | null> {
+  if (step === "-") return null;
+  await unlockAudioContext();
+
+  // Find bass string (lowest unmuted string: 0=6E, 1=5A, 2=4D)
+  const bassIdx = chord.frets.findIndex((f) => f >= 0);
+  const safeBass = bassIdx >= 0 ? bassIdx : 0;
+
+  if (step === "B") {
+    void playGuitarString(safeBass, Math.max(0, chord.frets[safeBass]), 0, 0.82, settings);
+    return safeBass;
+  }
+
+  if (step === "P") {
+    void playGuitarString(safeBass, Math.max(0, chord.frets[safeBass]), 0, 0.8, settings);
+    if (chord.frets[4] >= 0) void playGuitarString(4, chord.frets[4], 0.004, 0.65, settings);
+    if (chord.frets[5] >= 0) void playGuitarString(5, chord.frets[5], 0.008, 0.68, settings);
+    return 5;
+  }
+
+  // "3" -> stringIndex 3 (G), "2" -> 4 (B), "1" -> 5 (high e)
+  const targetIdx = step === "3" ? 3 : step === "2" ? 4 : 5;
+  const fret = chord.frets[targetIdx];
+  if (fret >= 0) {
+    void playGuitarString(targetIdx, fret, 0, 0.68, settings);
+    return targetIdx;
+  }
+  return null;
+}
+
+/**
+ * Crisp woodblock-style metronome click (high pitch on beat 1, warm click on beats 2-4).
+ */
+export async function playMetronomeClick(accent = false, volume = 0.65): Promise<void> {
+  if (volume <= 0.001) return;
+  const ctx = await unlockAudioContext();
+  const now = ctx.currentTime;
+
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = "triangle";
+  osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
+  osc.frequency.exponentialRampToValueAtTime(accent ? 660 : 440, now + 0.035);
+
+  gain.gain.setValueAtTime(Math.min(1, volume) * (accent ? 0.45 : 0.3), now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + 0.05);
 }

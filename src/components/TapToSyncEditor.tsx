@@ -29,6 +29,10 @@ import type { ChordEvent, ParsedLine, StrumPatternId } from "@/types/studio";
 import { BackingAudioEngine, type WaveformData } from "@/lib/audio/backing-engine";
 import { autoAlignChordsFromBlob } from "@/lib/audio/chord-aligner";
 import {
+  detectSectionAnchorsWithAI,
+  type SectionAnchorDescriptor,
+} from "@/lib/ai-chord-helper";
+import {
   autoTrimSilenceBlob,
   cutMiddleAudioBlob,
   trimAudioBlob,
@@ -38,6 +42,7 @@ import {
   type DragAffectMode,
 } from "@/components/MultiTrackSyncTimeline";
 import { getChordDefinition } from "@/lib/chord-db";
+import { STRUM_PATTERNS } from "@/lib/strum-patterns";
 import {
   preloadGuitarSamples,
   strumChord,
@@ -55,6 +60,10 @@ interface TapToSyncEditorProps {
   onEventsChange: (events: ChordEvent[]) => void;
   onSaveToDb: (events: ChordEvent[]) => Promise<void>;
   onBackingBlobReplaced?: (newBlob: Blob, newWaveform: WaveformData) => Promise<void> | void;
+  strumPattern?: StrumPatternId;
+  sectionStrums?: Record<string, StrumPatternId>;
+  onStrumPatternChange?: (pattern: StrumPatternId) => void;
+  onSectionStrumChange?: (sectionLabel: string, pattern: StrumPatternId | null) => void;
   onSectionStrumsDetected?: (
     sectionStrums: Record<string, StrumPatternId>,
     globalPattern: StrumPatternId
@@ -92,6 +101,10 @@ export function TapToSyncEditor({
   onEventsChange,
   onSaveToDb,
   onBackingBlobReplaced,
+  strumPattern = "pop",
+  sectionStrums = {},
+  onStrumPatternChange,
+  onSectionStrumChange,
   onSectionStrumsDetected,
 }: TapToSyncEditorProps) {
   const engineRef = useRef<BackingAudioEngine | null>(null);
@@ -131,6 +144,7 @@ export function TapToSyncEditor({
   const [savedNotice, setSavedNotice] = useState(false);
   const [lastShiftMsg, setLastShiftMsg] = useState<string | null>(null);
   const [autoSyncing, setAutoSyncing] = useState(false);
+  const [aiPinning, setAiPinning] = useState(false);
   const [trimmingWave, setTrimmingWave] = useState(false);
   const [cutMarkAMs, setCutMarkAMs] = useState<number | null>(null);
   const [lyricClickMode, setLyricClickMode] = useState<"mark" | "seek">("mark");
@@ -175,7 +189,7 @@ export function TapToSyncEditor({
     let bestTs = -1;
     for (let i = 0; i < chordEvents.length; i++) {
       const ts = chordEvents[i].timestampMs;
-      if (ts <= currentMs + 40 && ts >= bestTs) {
+      if (ts <= currentMs && ts >= bestTs) {
         bestTs = ts;
         bestIdx = i;
       }
@@ -995,6 +1009,114 @@ export function TapToSyncEditor({
         </div>
       </div>
 
+      {/* Live Sync Status Banner (immediately visible right below header) */}
+      {(autoSyncing || aiPinning || lastShiftMsg) && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+            autoSyncing || aiPinning
+              ? "border-violet-500/40 bg-violet-500/10 text-violet-200"
+              : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {autoSyncing || aiPinning ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            )}
+            <span className="truncate">
+              {autoSyncing
+                ? "กำลังวิเคราะห์เสียง MP3 (Auto-Sync)..."
+                : aiPinning
+                ? "AI กำลังฟังไฟล์ MP3 เพื่อปักหมุดทุกท่อน..."
+                : lastShiftMsg}
+            </span>
+          </div>
+          {!autoSyncing && !aiPinning && undoStack.length > 0 && (
+            <button
+              type="button"
+              onClick={handleUndoEdit}
+              className="cursor-pointer shrink-0 inline-flex items-center gap-1 rounded-md border border-white/15 bg-[#161a23] px-2 py-0.5 text-[11px] text-zinc-200 hover:text-white"
+            >
+              <Undo2 className="h-3 w-3" />
+              ย้อนกลับ
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Default Song & Per-Section Strum Pattern Selector (saved with song -> default in /play) */}
+      {onStrumPatternChange && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#101319] px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-amber-300">
+              <Guitar className="h-3.5 w-3.5" />
+              จังหวะดีดเริ่มต้นของเพลง:
+            </span>
+            <select
+              value={strumPattern}
+              onChange={(e) => {
+                const next = e.target.value as StrumPatternId;
+                onStrumPatternChange(next);
+                setSavedNotice(false);
+                setLastShiftMsg(
+                  `ตั้งจังหวะดีดหลักเป็น "${STRUM_PATTERNS[next]?.label ?? next}" (กด บันทึก Sync เพื่อบันทึก)`
+                );
+              }}
+              aria-label="จังหวะดีดเริ่มต้นของเพลง"
+              className="cursor-pointer rounded-lg border border-white/15 bg-[#0b0d12] px-2.5 py-1 text-xs text-stone-100 focus:border-amber-500 focus:outline-none"
+            >
+              {Object.values(STRUM_PATTERNS).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label} ({p.description})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {onSectionStrumChange && currentSectionLabel && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-zinc-400">
+                เฉพาะท่อน{" "}
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                  {currentSectionLabel}
+                </span>
+                :
+              </span>
+              <select
+                value={sectionStrums[currentSectionLabel] ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) {
+                    onSectionStrumChange(currentSectionLabel, null);
+                    setSavedNotice(false);
+                    setLastShiftMsg(
+                      `ท่อน [${currentSectionLabel}] กลับไปใช้จังหวะดีดหลักของเพลง`
+                    );
+                  } else {
+                    const next = val as StrumPatternId;
+                    onSectionStrumChange(currentSectionLabel, next);
+                    setSavedNotice(false);
+                    setLastShiftMsg(
+                      `ตั้งจังหวะดีดท่อน [${currentSectionLabel}] เป็น "${STRUM_PATTERNS[next]?.label ?? next}" (กด บันทึก Sync เพื่อบันทึก)`
+                    );
+                  }
+                }}
+                aria-label={`จังหวะดีดเฉพาะท่อน ${currentSectionLabel}`}
+                className="cursor-pointer rounded-lg border border-white/15 bg-[#0b0d12] px-2 py-1 text-xs text-stone-200 focus:border-amber-500 focus:outline-none"
+              >
+                <option value="">ใช้ตามจังหวะหลัก</option>
+                {Object.values(STRUM_PATTERNS).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* WAVE CUT / TRIM TOOLBAR (right above Track 1 Waveform) */}
       {backingBlob && onBackingBlobReplaced && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#101319] px-3 py-2 text-[11px]">
@@ -1111,6 +1233,44 @@ export function TapToSyncEditor({
         onDeleteWaveRange={
           backingBlob && onBackingBlobReplaced
             ? (startMs, endMs) => void handleDeleteWaveRange(startMs, endMs)
+            : undefined
+        }
+        aiPinning={aiPinning}
+        onAiDetectSectionPins={
+          backingBlob
+            ? async (sectionDescriptors: SectionAnchorDescriptor[]) => {
+                if (isPlaying) {
+                  engineRef.current?.pause();
+                  stopVirtualClock();
+                  setIsPlaying(false);
+                }
+                setAiPinning(true);
+                setLastShiftMsg("AI กำลังฟังไฟล์ MP3 เพื่อหาจุดเริ่มทุกท่อน...");
+                try {
+                  const res = await detectSectionAnchorsWithAI({
+                    audioBlob: backingBlob,
+                    durationSec: durationMs > 0 ? durationMs / 1000 : 240,
+                    songTitle,
+                    sections: sectionDescriptors,
+                  });
+                  const pinCount = Object.keys(res.anchors).length;
+                  const metaParts = [
+                    res.detectedKey ? `Key ${res.detectedKey}` : "",
+                    res.detectedBpm ? `~${res.detectedBpm} BPM` : "",
+                  ].filter(Boolean);
+                  const summary = `AI ปักหมุดครบ ${pinCount}/${sectionDescriptors.length} ท่อน${
+                    metaParts.length ? ` (${metaParts.join(" · ")})` : ""
+                  } — เฉลี่ยคอร์ด+เนื้อเพลงแล้ว`;
+                  return { anchors: res.anchors, summary };
+                } catch (err) {
+                  const msg =
+                    err instanceof Error ? err.message : "AI ปักหมุดไม่สำเร็จ";
+                  setLastShiftMsg(msg);
+                  return null;
+                } finally {
+                  setAiPinning(false);
+                }
+              }
             : undefined
         }
       />

@@ -25,6 +25,56 @@ import {
 import type { LocalMediaAsset, MediaType, Song, SongInput } from "@/types/studio";
 
 const SONGS_COLLECTION = "guitar_songs";
+const LOCAL_STRUMS_KEY = "guitar-studio-section-strums-v1";
+const LEGACY_STRUM_PATTERNS = new Set(["pop", "ballad", "folk", "rock", "fingerpick"]);
+
+function saveLocalStrumMeta(songId: string, strumPattern?: string, sectionStrums?: Song["sectionStrums"]) {
+  if (typeof window === "undefined") return;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_STRUMS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, { strumPattern?: string; sectionStrums?: Song["sectionStrums"] }>) : {};
+    map[songId] = { strumPattern, sectionStrums };
+    window.localStorage.setItem(LOCAL_STRUMS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readLocalStrumMeta(songId: string): { strumPattern?: string; sectionStrums?: Song["sectionStrums"] } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_STRUMS_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, { strumPattern?: string; sectionStrums?: Song["sectionStrums"] }>;
+    return map[songId] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSongDocWithFallback(
+  db: NonNullable<ReturnType<typeof getFirebaseDb>>,
+  songId: string,
+  song: Song
+): Promise<void> {
+  saveLocalStrumMeta(songId, song.strumPattern, song.sectionStrums);
+  try {
+    await setDoc(doc(db, SONGS_COLLECTION, songId), song);
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code ?? "";
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    const isPerm = code.includes("permission-denied") || msg.toLowerCase().includes("permission");
+    if (!isPerm) throw err;
+
+    // Retry with legacy Firestore schema (omitting sectionStrums & mapping new strumPattern IDs)
+    const { sectionStrums: _omit, ...legacyDoc } = song;
+    void _omit;
+    if (!LEGACY_STRUM_PATTERNS.has(legacyDoc.strumPattern)) {
+      legacyDoc.strumPattern = "pop";
+    }
+    await setDoc(doc(db, SONGS_COLLECTION, songId), legacyDoc);
+  }
+}
 
 function generateId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -34,6 +84,14 @@ function generateId(): string {
 }
 
 function docToSong(data: Record<string, unknown>, id: string): Song {
+  const localMeta = readLocalStrumMeta(id);
+  const remoteSectionStrums =
+    data.sectionStrums && typeof data.sectionStrums === "object"
+      ? (data.sectionStrums as Song["sectionStrums"])
+      : undefined;
+  const remoteStrum =
+    typeof data.strumPattern === "string" ? data.strumPattern : "pop";
+
   return {
     id: typeof data.id === "string" ? data.id : id,
     ownerId: typeof data.ownerId === "string" ? data.ownerId : undefined,
@@ -41,11 +99,14 @@ function docToSong(data: Record<string, unknown>, id: string): Song {
     artist: typeof data.artist === "string" ? data.artist : null,
     bpm: typeof data.bpm === "number" ? data.bpm : 84,
     transpose: typeof data.transpose === "number" ? data.transpose : 0,
-    strumPattern: typeof data.strumPattern === "string" ? data.strumPattern : "pop",
+    strumPattern:
+      remoteStrum === "pop" && localMeta?.strumPattern
+        ? localMeta.strumPattern
+        : remoteStrum,
     sectionStrums:
-      data.sectionStrums && typeof data.sectionStrums === "object"
-        ? (data.sectionStrums as Song["sectionStrums"])
-        : {},
+      remoteSectionStrums && Object.keys(remoteSectionStrums).length > 0
+        ? remoteSectionStrums
+        : localMeta?.sectionStrums ?? {},
     rawChordText: typeof data.rawChordText === "string" ? data.rawChordText : "",
     uniqueChords: Array.isArray(data.uniqueChords) ? (data.uniqueChords as string[]) : [],
     chordEvents: Array.isArray(data.chordEvents)
@@ -123,7 +184,7 @@ export async function createCloudSong(uid: string, input: SongInput): Promise<So
     updatedAt: now,
   };
 
-  await setDoc(doc(db, SONGS_COLLECTION, id), created);
+  await writeSongDocWithFallback(db, id, created);
   return created;
 }
 
@@ -194,7 +255,7 @@ export async function updateCloudSong(
     updatedAt: new Date().toISOString(),
   };
 
-  await setDoc(doc(db, SONGS_COLLECTION, songId), updated);
+  await writeSongDocWithFallback(db, songId, updated);
   return updated;
 }
 
@@ -346,6 +407,7 @@ export async function resolveSongMedia(
   if (!backingBlob && !vocalBlob) return local;
 
   return {
+    ...local,
     songId: song.id,
     backingTrackBlob: backingBlob,
     backingTrackName: backingName,

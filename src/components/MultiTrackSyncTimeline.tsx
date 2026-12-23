@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Magnet, MoveHorizontal, Wand2 } from "lucide-react";
+import { Loader2, Magnet, MoveHorizontal, Pin, PinOff, Sparkles, Wand2 } from "lucide-react";
 import type { ChordEvent, ParsedLine } from "@/types/studio";
+import type { SectionAnchorDescriptor } from "@/lib/ai-chord-helper";
 
 export type DragAffectMode = "ripple" | "single" | "all";
 
@@ -23,6 +24,10 @@ interface MultiTrackSyncTimelineProps {
   onBeginDragHistory: () => void;
   onShiftAllLive: (updated: ChordEvent[], msg: string) => void;
   onDeleteWaveRange?: (startMs: number, endMs: number) => void;
+  onAiDetectSectionPins?: (
+    sections: SectionAnchorDescriptor[]
+  ) => Promise<{ anchors: Record<string, number>; summary: string } | null>;
+  aiPinning?: boolean;
 }
 
 function formatShort(ms: number): string {
@@ -91,6 +96,8 @@ export function MultiTrackSyncTimeline({
   onBeginDragHistory,
   onShiftAllLive,
   onDeleteWaveRange,
+  onAiDetectSectionPins,
+  aiPinning = false,
 }: MultiTrackSyncTimelineProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -99,6 +106,7 @@ export function MultiTrackSyncTimeline({
   const [isDragging, setIsDragging] = useState(false);
   const [snappedToPlayhead, setSnappedToPlayhead] = useState(false);
   const dragRef = useRef<ActiveDrag>({ kind: "none" });
+  const [pinnedSections, setPinnedSections] = useState<Record<string, number>>({});
   const [waveSelection, setWaveSelection] = useState<{
     startMs: number;
     endMs: number;
@@ -239,8 +247,8 @@ export function MultiTrackSyncTimeline({
       const nextStart = blocks[i + 1]?.startMs;
       blocks[i].endMs =
         nextStart !== undefined
-          ? Math.max(blocks[i].startMs + 800, nextStart - 80)
-          : Math.min(totalAxisMs, blocks[i].startMs + 5000);
+          ? Math.max(blocks[i].startMs + 200, nextStart)
+          : totalAxisMs;
     }
     return blocks;
   }, [lines, chordEvents, totalAxisMs]);
@@ -352,6 +360,148 @@ export function MultiTrackSyncTimeline({
         ratio * 100
       )}%)`
     );
+  };
+
+  // Songsterr-style Section Anchor Pin Sync on MP3 waveform:
+  // Pinning section starts interpolates all chords + lyrics proportionally between pinned anchors
+  // and scales the remaining tail to match the last pinned span's tempo.
+  const applySectionPins = (nextPins: Record<string, number>, statusMsg: string) => {
+    const anchors = sections
+      .filter((s) => nextPins[s.id] !== undefined)
+      .map((s) => ({
+        sectionId: s.id,
+        label: s.label,
+        eventIndex: s.startIndex,
+        targetMs: nextPins[s.id],
+      }))
+      .sort((a, b) => a.eventIndex - b.eventIndex);
+
+    if (anchors.length === 0 || chordEvents.length === 0) return;
+
+    onBeginDragHistory();
+
+    const firstA = anchors[0];
+    const lastA = anchors[anchors.length - 1];
+    const firstOldMs = chordEvents[firstA.eventIndex]?.timestampMs ?? 0;
+    const firstDelta = firstA.targetMs - firstOldMs;
+
+    // Tail tempo ratio from the last two pinned anchors (if >= 2 pins)
+    let tailRatio = 1;
+    if (anchors.length >= 2) {
+      const prevA = anchors[anchors.length - 2];
+      const oldSpan =
+        (chordEvents[lastA.eventIndex]?.timestampMs ?? 0) -
+        (chordEvents[prevA.eventIndex]?.timestampMs ?? 0);
+      const newSpan = lastA.targetMs - prevA.targetMs;
+      if (oldSpan > 500 && newSpan > 500) {
+        tailRatio = Math.max(0.4, Math.min(2.5, newSpan / oldSpan));
+      }
+    }
+    const lastOldMs = chordEvents[lastA.eventIndex]?.timestampMs ?? 0;
+
+    const updated = chordEvents.map((ev, idx) => {
+      if (idx < firstA.eventIndex) {
+        return {
+          ...ev,
+          timestampMs: Math.max(0, Math.round(ev.timestampMs + firstDelta)),
+        };
+      }
+      if (idx > lastA.eventIndex) {
+        const offsetFromLast = ev.timestampMs - lastOldMs;
+        return {
+          ...ev,
+          timestampMs: Math.max(0, Math.round(lastA.targetMs + offsetFromLast * tailRatio)),
+        };
+      }
+      for (let m = 0; m < anchors.length; m++) {
+        const a = anchors[m];
+        if (idx === a.eventIndex) {
+          return { ...ev, timestampMs: a.targetMs };
+        }
+        const b = anchors[m + 1];
+        if (b && idx > a.eventIndex && idx < b.eventIndex) {
+          const oldA = chordEvents[a.eventIndex]?.timestampMs ?? 0;
+          const oldB = chordEvents[b.eventIndex]?.timestampMs ?? oldA;
+          const oldSpan = oldB - oldA;
+          const frac =
+            oldSpan > 100
+              ? (ev.timestampMs - oldA) / oldSpan
+              : (idx - a.eventIndex) / Math.max(1, b.eventIndex - a.eventIndex);
+          return {
+            ...ev,
+            timestampMs: Math.max(0, Math.round(a.targetMs + frac * (b.targetMs - a.targetMs))),
+          };
+        }
+      }
+      return ev;
+    });
+
+    setPinnedSections(nextPins);
+    onShiftAllLive(updated, statusMsg);
+  };
+
+  const handlePinSectionAtCurrentMs = (targetSec = activeSection) => {
+    if (!targetSec || chordEvents.length === 0) return;
+    const pinMs = Math.max(0, Math.round(currentMs));
+
+    const nextPins: Record<string, number> = { ...pinnedSections, [targetSec.id]: pinMs };
+    for (const s of sections) {
+      if (s.id === targetSec.id) continue;
+      const existing = nextPins[s.id];
+      if (existing === undefined) continue;
+      if (s.startIndex < targetSec.startIndex && existing >= pinMs) {
+        delete nextPins[s.id];
+      } else if (s.startIndex > targetSec.startIndex && existing <= pinMs) {
+        delete nextPins[s.id];
+      }
+    }
+
+    const pinCount = Object.keys(nextPins).length;
+    applySectionPins(
+      nextPins,
+      `ปักหมุด [${targetSec.label}] ตรง ${formatTenths(pinMs)} (${pinCount} หมุด · เฉลี่ยคอร์ด+เนื้ออัตโนมัติ)`
+    );
+  };
+
+  const handleRunAiPinSections = async () => {
+    if (!onAiDetectSectionPins || sections.length === 0) return;
+    const descriptors: SectionAnchorDescriptor[] = sections.map((s) => {
+      const firstChords = s.eventIndices
+        .slice(0, 4)
+        .map((idx) => chordEvents[idx]?.chord ?? "")
+        .filter(Boolean)
+        .join(" ");
+      const firstEv = chordEvents[s.startIndex];
+      const lyricLine = firstEv
+        ? lines.find((l) => !l.isSectionHeader && l.lineIndex === firstEv.lineIndex)
+        : undefined;
+      const firstLyric = lyricLine
+        ? lyricLine.segments
+            .map((seg) => seg.lyric.trim())
+            .filter(Boolean)
+            .join(" ")
+            .slice(0, 60)
+        : "";
+      return {
+        id: s.id,
+        label: s.label,
+        firstChords,
+        firstLyric,
+      };
+    });
+
+    const res = await onAiDetectSectionPins(descriptors);
+    if (res && Object.keys(res.anchors).length > 0) {
+      applySectionPins(res.anchors, res.summary);
+    }
+  };
+
+  const handleUnpinSection = (secId: string) => {
+    setPinnedSections((prev) => {
+      const next = { ...prev };
+      delete next[secId];
+      return next;
+    });
   };
 
   // Auto-scroll horizontal timeline to keep yellow playhead synced with Note-Time (both playing & seeking)
@@ -695,58 +845,129 @@ export function MultiTrackSyncTimeline({
         </div>
       </div>
 
-      {/* Per-Section Duration Scaler (compress/stretch each Verse/Chorus to match MP3) */}
-      {activeSection && activeSection.eventIndices.length >= 2 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0e1117] px-3 py-1.5 text-[11px]">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-zinc-400">ยืด/หดเฉพาะท่อน:</span>
-            <select
-              value={activeSection.id}
-              onChange={(e) => {
-                const sec = sections.find((s) => s.id === e.target.value);
-                if (sec) {
-                  onSelectEvent(sec.startIndex);
-                  const ev = chordEvents[sec.startIndex];
-                  if (ev) onSeekMs(ev.timestampMs);
-                }
-              }}
-              className="rounded border border-white/15 bg-[#161a23] px-2 py-0.5 font-mono text-[11px] text-amber-300 focus:border-amber-500 focus:outline-none"
-            >
-              {sections.map((s) => (
-                <option key={s.id} value={s.id}>
-                  [{s.label}] ({s.eventIndices.length} คอร์ด)
-                </option>
-              ))}
-            </select>
-            {[
-              { label: "หด -10%", ratio: 0.9 },
-              { label: "หด -5%", ratio: 0.95 },
-              { label: "ยืด +5%", ratio: 1.05 },
-              { label: "ยืด +10%", ratio: 1.1 },
-            ].map((b) => (
+      {/* Section Anchor Pin Sync Bar + Per-Section Scaler */}
+      {sections.length > 0 && activeSection && (
+        <div className="border-b border-white/[0.06] bg-[#0e1117] px-3 py-2 space-y-2 text-[11px]">
+          {/* Row 1: Pin current section to yellow playhead on Wave */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 font-medium text-emerald-300">
+                <Pin className="h-3.5 w-3.5" />
+                ปักหมุดหัวท่อนบน Wave:
+              </span>
               <button
-                key={b.label}
                 type="button"
-                onClick={() => handleScaleSection(b.ratio)}
-                className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px] font-medium transition-colors ${
-                  b.ratio < 1
-                    ? "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
-                    : "border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
-                }`}
+                onClick={() => handlePinSectionAtCurrentMs(activeSection)}
+                className="cursor-pointer inline-flex items-center gap-1.5 rounded-md border border-emerald-400/60 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 transition-colors"
+                title="เลื่อนเส้นเหลืองบน Wave ไปยังจุดเริ่มของท่อนนี้ แล้วกดปุ่มนี้เพื่อปักหมุดและเฉลี่ยคอร์ด+เนื้อเพลงระหว่างหมุดอัตโนมัติ"
               >
-                {b.label}
+                <Pin className="h-3 w-3" />
+                ปักหมุด [{activeSection.label}] ตรง {formatTenths(currentMs)}
               </button>
-            ))}
+              {onAiDetectSectionPins && (
+                <button
+                  type="button"
+                  disabled={aiPinning}
+                  onClick={() => void handleRunAiPinSections()}
+                  className="cursor-pointer inline-flex items-center gap-1.5 rounded-md border border-violet-400/60 bg-violet-500/20 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-500/30 disabled:opacity-50 transition-colors"
+                  title="ให้ Gemini AI ฟังไฟล์ MP3 แล้วตรวจจับเวลาเริ่มทุกท่อน (Intro, Verse, Chorus, Solo) ปักหมุดและซิงก์ให้อัตโนมัติ"
+                >
+                  {aiPinning ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" />
+                  )}
+                  {aiPinning ? "AI กำลังฟังเพลง..." : "AI ปักหมุดทุกท่อน"}
+                </button>
+              )}
+              {Object.keys(pinnedSections).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setPinnedSections({})}
+                  className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#161a23] px-2 py-1 text-[10px] text-zinc-400 hover:text-white transition-colors"
+                  title="ล้างหมุดทั้งหมด (เวลาคอร์ดที่ซิงก์ไว้ยังคงเดิม)"
+                >
+                  <PinOff className="h-3 w-3" />
+                  ล้างหมุด ({Object.keys(pinnedSections).length})
+                </button>
+              )}
+            </div>
+
+            {activeSection.eventIndices.length >= 2 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {[
+                  { label: "หด -5%", ratio: 0.95 },
+                  { label: "ยืด +5%", ratio: 1.05 },
+                ].map((b) => (
+                  <button
+                    key={b.label}
+                    type="button"
+                    onClick={() => handleScaleSection(b.ratio)}
+                    className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                      b.ratio < 1
+                        ? "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                        : "border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                    }`}
+                  >
+                    {b.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={handleFitActiveSectionEndToNow}
+                  className="cursor-pointer inline-flex items-center gap-1 rounded border border-white/15 bg-[#161a23] px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:border-amber-400/50 hover:text-amber-300 transition-colors"
+                  title="ยืด/หดคอร์ดในท่อนนี้ให้จบตรงเวลาปัจจุบัน"
+                >
+                  <Wand2 className="h-3 w-3" />
+                  จบตรง {formatTenths(currentMs)}
+                </button>
+              </div>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={handleFitActiveSectionEndToNow}
-            className="cursor-pointer inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
-            title="เล่นเพลงไปที่จุดจบของท่อนนี้ แล้วกดปุ่มนี้เพื่อยืด/หดคอร์ดทั้งหมดในท่อนให้จบตรงเวลาปัจจุบันเป๊ะ (พร้อมดันท่อนหลังตาม)"
-          >
-            <Wand2 className="h-3 w-3" />
-            ให้ [{activeSection.label}] จบตรง {formatTenths(currentMs)}
-          </button>
+
+          {/* Row 2: Clickable Section Anchor Pills */}
+          <div className="flex flex-wrap items-center gap-1">
+            {sections.map((s) => {
+              const isSelected = s.id === activeSection.id;
+              const isPinned = pinnedSections[s.id] !== undefined;
+              const secMs = chordEvents[s.startIndex]?.timestampMs ?? 0;
+              return (
+                <div key={s.id} className="inline-flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectEvent(s.startIndex);
+                      onSeekMs(secMs);
+                    }}
+                    className={`cursor-pointer inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                      isPinned
+                        ? isSelected
+                          ? "border-emerald-400 bg-emerald-500/30 text-white font-semibold"
+                          : "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                        : isSelected
+                        ? "border-amber-400 bg-amber-500/20 text-amber-200 font-semibold"
+                        : "border-white/10 bg-[#14171f] text-zinc-400 hover:border-white/25 hover:text-stone-200"
+                    }`}
+                    title={`คลิกเพื่อเลือกท่อน [${s.label}] (${s.eventIndices.length} คอร์ด · ${formatTenths(secMs)})`}
+                  >
+                    {isPinned && <Pin className="h-2.5 w-2.5 text-emerald-300" />}
+                    <span className="font-sans">{s.label}</span>
+                    <span className="opacity-75 tabular-nums">{formatTenths(secMs)}</span>
+                  </button>
+                  {isPinned && (
+                    <button
+                      type="button"
+                      onClick={() => handleUnpinSection(s.id)}
+                      className="cursor-pointer -ml-1 rounded-r border border-l-0 border-emerald-500/40 bg-emerald-500/10 px-1 py-0.5 text-[9px] text-emerald-300 hover:bg-rose-500/30 hover:text-rose-200"
+                      title={`ถอนหมุด [${s.label}]`}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -772,6 +993,25 @@ export function MultiTrackSyncTimeline({
               }`}
             />
           </div>
+
+          {/* Pinned Section Anchor Flags across all 3 tracks */}
+          {sections
+            .filter((s) => pinnedSections[s.id] !== undefined)
+            .map((s) => {
+              const pinMs = pinnedSections[s.id];
+              const leftPct = totalAxisMs > 0 ? (pinMs / totalAxisMs) * 100 : 0;
+              return (
+                <div
+                  key={`pin-line-${s.id}`}
+                  style={{ left: `${Math.min(100, Math.max(0, leftPct))}%` }}
+                  className="pointer-events-none absolute top-0 bottom-0 z-20 border-l border-dashed border-emerald-400/80"
+                >
+                  <span className="absolute top-0.5 left-1 whitespace-nowrap rounded bg-emerald-500/90 px-1 py-px font-sans text-[9px] font-bold text-zinc-950 shadow">
+                    {s.label}
+                  </span>
+                </div>
+              );
+            })}
 
           {/* 0. Shared Time Ruler */}
           <div
@@ -905,10 +1145,11 @@ export function MultiTrackSyncTimeline({
             {lyricBlocks.map((b) => {
               const leftPct = (b.startMs / totalAxisMs) * 100;
               const blockW = Math.max(
-                1.2,
+                0.4,
                 ((b.endMs - b.startMs) / totalAxisMs) * 100
               );
-              const isActive = currentMs >= b.startMs && currentMs < b.endMs;
+              const isActive =
+                playingEventIndex >= 0 && b.eventIndices.includes(playingEventIndex);
               const isCursorBlock = b.eventIndices.includes(cursorIndex);
               return (
                 <button

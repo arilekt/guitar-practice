@@ -462,6 +462,21 @@ export function transposeChord(chordName: string, semitones: number): string {
   return `${nextRoot}${quality}${nextBass}`;
 }
 
+/**
+ * Simplifies extended/slash guitar chords for beginner practice (Songsterr Chords-mode style):
+ * e.g. "D7" -> "D", "Asus2" -> "A", "F#m7" -> "F#m", "Cmaj7" -> "C", "Am/E" -> "Am".
+ */
+export function simplifyChordName(chordName: string): string {
+  const clean = chordName.trim();
+  const base = clean.split("/")[0];
+  const m = base.match(/^([A-G][#b]?)(.*)$/);
+  if (!m) return clean;
+  const root = m[1];
+  const rest = m[2];
+  const isMinor = /^m(?!aj)/i.test(rest) || /^min/i.test(rest);
+  return isMinor ? `${root}m` : root;
+}
+
 export function getChordDefinition(chordName: string): ChordDefinition {
   const trimmed = chordName.trim();
   if (CHORD_DB[trimmed]) {

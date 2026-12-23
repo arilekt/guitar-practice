@@ -391,3 +391,169 @@ export async function generateChordsWithAI(params: {
   }
   throw new Error(`AI แกะคอร์ดไม่สำเร็จ: ${shortReason || "unknown error"}`);
 }
+
+export interface SectionAnchorDescriptor {
+  id: string;
+  label: string;
+  firstChords: string;
+  firstLyric: string;
+}
+
+export interface AiSectionAnchorsResult {
+  anchors: Record<string, number>; // sectionId -> startMs
+  detectedKey?: string;
+  detectedBpm?: number;
+}
+
+const SECTION_ANCHORS_SCHEMA = Schema.object({
+  properties: {
+    detectedKey: Schema.string({
+      description: "Detected musical key of the audio (e.g. C, G, Am, D)",
+    }),
+    detectedBpm: Schema.integer({
+      description: "Detected tempo in BPM (40..220)",
+    }),
+    anchors: Schema.array({
+      description: "Start timestamp in seconds for each song section in chronological order",
+      items: Schema.object({
+        properties: {
+          sectionId: Schema.string({
+            description: "Exact sectionId from the provided list",
+          }),
+          startSec: Schema.number({
+            description: "Exact start time in seconds (e.g. 12.4) when this section begins in the audio",
+          }),
+        },
+        required: ["sectionId", "startSec"],
+      }),
+    }),
+  },
+  required: ["anchors"],
+});
+
+export async function detectSectionAnchorsWithAI(params: {
+  audioBlob: Blob;
+  durationSec: number;
+  songTitle?: string;
+  sections: SectionAnchorDescriptor[];
+}): Promise<AiSectionAnchorsResult> {
+  const app = getFirebaseApp();
+  if (!app) {
+    throw new Error("ยังไม่ได้ตั้งค่า Firebase config");
+  }
+  if (!params.audioBlob || params.audioBlob.size === 0) {
+    throw new Error("ไม่พบไฟล์เสียง MP3 สำหรับให้ AI วิเคราะห์");
+  }
+  if (params.audioBlob.size > MAX_INLINE_AUDIO_BYTES) {
+    throw new Error("ไฟล์เสียงใหญ่เกิน 15 MB สำหรับส่งให้ AI วิเคราะห์");
+  }
+  if (params.sections.length === 0) {
+    throw new Error("ไม่พบหัวท่อนเพลงในเนื้อร้อง");
+  }
+
+  const ai = getAI(app, { backend: new GoogleAIBackend() });
+  const base64 = await blobToBase64(params.audioBlob);
+
+  const sectionListText = params.sections
+    .map(
+      (s, i) =>
+        `${i + 1}. sectionId="${s.id}" | label="[${s.label}]" | openingChords="${s.firstChords}" | firstLyric="${s.firstLyric}"`
+    )
+    .join("\n");
+
+  const prompt = [
+    "You are an expert audio engineer and musician performing precise audio-to-lyrics/chord structural alignment.",
+    `Song title: ${params.songTitle || "Unknown"}`,
+    `Audio total duration: ${params.durationSec.toFixed(1)} seconds.`,
+    "",
+    "Listen carefully to the attached audio from 0.0s to the end.",
+    "Find the EXACT start timestamp (in seconds, with 0.1s precision) where each of the following sections begins in the audio.",
+    "Match both the sung lyrics (Thai/English) and the instrumental chord/drum changes.",
+    "- For [Intro], mark the exact moment the first instrument/chord enters.",
+    "- For vocal sections ([Verse], [Pre-Chorus], [Chorus], [Bridge]), mark the exact moment the first chord/syllable of that section starts.",
+    "- For instrumental/solo sections ([Instru], [Solo], [Outro]), mark the exact moment the instrumental break begins.",
+    "- Timestamps MUST be strictly increasing and within 0.0 to total duration.",
+    "",
+    "Sections to locate:",
+    sectionListText,
+  ].join("\n");
+
+  const parts: Array<string | Part> = [
+    prompt,
+    {
+      type: "inlineData",
+      inlineData: {
+        data: base64,
+        mimeType: params.audioBlob.type || "audio/mpeg",
+      },
+    },
+  ];
+
+  const candidateModels = ["gemini-3-flash-preview", "gemini-3.5-flash-lite"];
+  let lastError: unknown = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      const model = getGenerativeModel(ai, {
+        model: modelName,
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: SECTION_ANCHORS_SCHEMA,
+          temperature: 0.1,
+        },
+      });
+      const result = await model.generateContent(parts);
+      const parsed = JSON.parse(result.response.text()) as {
+        detectedKey?: string;
+        detectedBpm?: number;
+        anchors?: Array<{ sectionId: string; startSec: number }>;
+      };
+
+      const rawMap = new Map<string, number>();
+      for (const item of parsed.anchors ?? []) {
+        if (typeof item.sectionId === "string" && Number.isFinite(item.startSec)) {
+          const clampedSec = Math.max(0, Math.min(params.durationSec, item.startSec));
+          rawMap.set(item.sectionId, Math.round(clampedSec * 1000));
+        }
+      }
+
+      // Enforce strictly ascending order matching section sequence
+      const anchors: Record<string, number> = {};
+      let lastMs = -1;
+      for (const s of params.sections) {
+        const ms = rawMap.get(s.id);
+        if (ms !== undefined && ms > lastMs) {
+          anchors[s.id] = ms;
+          lastMs = ms;
+        }
+      }
+
+      if (Object.keys(anchors).length === 0) {
+        throw new Error("AI ไม่สามารถระบุเวลาหัวท่อนจากไฟล์เสียงได้");
+      }
+
+      return {
+        anchors,
+        detectedKey: parsed.detectedKey?.trim() || undefined,
+        detectedBpm:
+          typeof parsed.detectedBpm === "number" &&
+          parsed.detectedBpm >= 40 &&
+          parsed.detectedBpm <= 220
+            ? Math.round(parsed.detectedBpm)
+            : undefined,
+      };
+    } catch (err) {
+      console.warn(`[AI Section Anchors] ${modelName} failed:`, err);
+      lastError = err;
+    }
+  }
+
+  const msg = lastError instanceof Error ? lastError.message : String(lastError ?? "");
+  if (msg.includes("401") || msg.toLowerCase().includes("app check")) {
+    throw new Error(
+      "ติด Firebase App Check บน localhost (ตรวจ debug token ใน Firebase Console หรือทดสอบบน PROD)"
+    );
+  }
+  const shortReason = msg.length > 160 ? `${msg.slice(0, 160)}...` : msg;
+  throw new Error(`AI ปักหมุดหัวท่อนไม่สำเร็จ: ${shortReason || "unknown error"}`);
+}

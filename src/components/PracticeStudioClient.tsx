@@ -26,16 +26,24 @@ import { getSoloTrackForSong } from "@/lib/tab-presets";
 import {
   findAnchorFingers,
   getChordDefinition,
+  simplifyChordName,
   transposeChord,
 } from "@/lib/chord-db";
 import {
+  FINGERPICK_PATTERNS,
   getStrumPattern,
+  pickStepLabel,
   STRUM_PATTERNS,
   strokeSymbol,
+  type FingerpickPatternId,
+  type PickStep,
   type StrumStroke,
 } from "@/lib/strum-patterns";
 import { saveBackingTrack, updateSong } from "@/lib/local-db";
 import { autoAlignChordsFromBlob } from "@/lib/audio/chord-aligner";
+import { parseMusicXmlScore } from "@/lib/musicxml-parser";
+import { BandScorePlayer } from "@/lib/audio/band-synth";
+import type { TabEvent } from "@/types/studio";
 import { resolveSongMedia, updateCloudSong } from "@/lib/cloud-songs";
 import { useAuth } from "@/lib/auth-context";
 import { withBasePath } from "@/lib/asset-path";
@@ -47,6 +55,8 @@ import {
 import {
   playChuckMute,
   playGuitarString,
+  playMetronomeClick,
+  pluckFingerpickStep,
   preloadGuitarSamples,
   strumChord,
   unlockAudioContext,
@@ -109,6 +119,16 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [guitarTone, setGuitarTone] = useState<GuitarTone>("acoustic");
   const [guitarEffects, setGuitarEffects] = useState<GuitarEffect[]>([]);
   const [synthVolume, setSynthVolume] = useState(0.85);
+  const [playTechnique, setPlayTechnique] = useState<"strum" | "pick">("strum");
+  const [strumSubdivision, setStrumSubdivision] = useState<1 | 2>(1);
+  const [countInEnabled, setCountInEnabled] = useState(false);
+  const [countInBeat, setCountInBeat] = useState<number | null>(null);
+  const countInTimerRef = useRef<number | null>(null);
+  const [metronomeEnabled, setMetronomeEnabled] = useState(false);
+  const [simplifyChords, setSimplifyChords] = useState(false);
+  const [fingerpickPatternId, setFingerpickPatternId] =
+    useState<FingerpickPatternId>("pick-basic");
+  const [customPickSteps, setCustomPickSteps] = useState<PickStep[] | null>(null);
   const [strumPatternId, setStrumPatternId] = useState<StrumPatternId>(
     (song.strumPattern as StrumPatternId) || "pop"
   );
@@ -118,7 +138,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [customSteps, setCustomSteps] = useState<StrumStroke[] | null>(null);
   const [transpose, setTranspose] = useState(song.transpose);
 
-  // Backing track / stems
+  // Backing track / stems / MusicXML full-band score
   const [vocalCut, setVocalCut] = useState(0);
   const [vocalStemMix, setVocalStemMix] = useState(0);
   const [hasLocalBacking, setHasLocalBacking] = useState(false);
@@ -126,6 +146,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [vocalStemBlob, setVocalStemBlob] = useState<Blob | null>(null);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
+  const [xmlSoloTabEvents, setXmlSoloTabEvents] = useState<TabEvent[] | null>(null);
+  const [hasBandScore, setHasBandScore] = useState(false);
+  const bandPlayerRef = useRef<BandScorePlayer | null>(null);
 
   // A-B Loop
   const [loopStartMs, setLoopStartMs] = useState<number | null>(null);
@@ -172,8 +195,11 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   );
 
   const soloTabEvents = useMemo(
-    () => getSoloTrackForSong(song.title, song.bpm),
-    [song.title, song.bpm]
+    () =>
+      xmlSoloTabEvents && xmlSoloTabEvents.length > 0
+        ? xmlSoloTabEvents
+        : getSoloTrackForSong(song.title, song.bpm),
+    [xmlSoloTabEvents, song.title, song.bpm]
   );
 
   const events = parsed.chordEvents;
@@ -228,12 +254,27 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     [customSteps, strumPattern.steps]
   );
 
+  const activePickSteps: PickStep[] = useMemo(
+    () => customPickSteps ?? [...FINGERPICK_PATTERNS[fingerpickPatternId].steps],
+    [customPickSteps, fingerpickPatternId]
+  );
+
   const handleCycleBeatStep = (idx: number) => {
     const order: StrumStroke[] = ["D", "U", "M", "-"];
     const base = customSteps ? [...customSteps] : [...strumPattern.steps];
     const curIdx = order.indexOf(base[idx]);
     base[idx] = order[(curIdx + 1) % order.length];
     setCustomSteps(base);
+  };
+
+  const handleCyclePickStep = (idx: number) => {
+    const order: PickStep[] = ["B", "3", "2", "1", "P", "-"];
+    const base = customPickSteps
+      ? [...customPickSteps]
+      : [...FINGERPICK_PATTERNS[fingerpickPatternId].steps];
+    const curIdx = order.indexOf(base[idx]);
+    base[idx] = order[(curIdx + 1) % order.length];
+    setCustomPickSteps(base);
   };
 
   const lineTimings = useMemo(() => {
@@ -263,6 +304,11 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     customSteps,
     sectionStrums,
     fallbackPatternId: strumPatternId,
+    playTechnique,
+    strumSubdivision,
+    metronomeEnabled,
+    simplifyChords,
+    pickSteps: activePickSteps,
     trackMode,
   });
   synthConfigRef.current = {
@@ -275,6 +321,11 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     customSteps,
     sectionStrums,
     fallbackPatternId: strumPatternId,
+    playTechnique,
+    strumSubdivision,
+    metronomeEnabled,
+    simplifyChords,
+    pickSteps: activePickSteps,
     trackMode,
   };
 
@@ -328,6 +379,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             triggerAudio &&
             tIdx >= 0 &&
             synthConfigRef.current.enabled &&
+            !hasBandScoreRef.current &&
             synthConfigRef.current.trackMode !== "chord"
           ) {
             const cfg = synthConfigRef.current;
@@ -402,14 +454,18 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         }
       }
 
-      // 6. Phase-locked 8th-note beat step: ALWAYS anchors Beat 1 (step 0) to curEv.timestampMs
-      // so the strum pattern NEVER drifts out of phase with chord changes!
+      // 6. Bar-locked rhythmic subdivision: computes real musical bar count (0.5 / 1 / 2 / 4 bars)
+      // inside each chord span so 2-bar chords loop the pattern twice cleanly & 2x mode gives crisp 16th-note groove!
       if (curEv) {
+        const cfg = synthConfigRef.current;
         const elapsedInChord = Math.max(0, ms - curEv.timestampMs);
-        const chordDur = nextEv ? nextEv.timestampMs - curEv.timestampMs : msPerMeasure;
-        const stepMs =
-          chordDur >= 1800 && chordDur <= 3400 ? chordDur / 8 : msPerEighth;
-        const localStep = Math.floor(elapsedInChord / Math.max(80, stepMs));
+        const chordDur = nextEv ? Math.max(400, nextEv.timestampMs - curEv.timestampMs) : msPerMeasure;
+        const estimatedBars = Math.max(
+          0.5,
+          Math.min(4, Math.round((chordDur / Math.max(1000, msPerMeasure)) * 2) / 2)
+        );
+        const stepMs = chordDur / (estimatedBars * 8 * cfg.strumSubdivision);
+        const localStep = Math.floor(elapsedInChord / Math.max(65, stepMs));
         const uniqueStepKey = evIdx * 1000 + localStep;
         if (uniqueStepKey !== lastGlobalStepRef.current) {
           lastGlobalStepRef.current = uniqueStepKey;
@@ -417,46 +473,91 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
           setCurrentStepIdx(stepIdx);
 
           if (triggerAudio) {
-            const cfg = synthConfigRef.current;
-            const secLabel = lineToSection.get(curEv.lineIndex);
-            const secPatId =
-              secLabel && cfg.sectionStrums[secLabel]
-                ? cfg.sectionStrums[secLabel]
-                : cfg.fallbackPatternId;
-            const beatSteps = cfg.customSteps ?? getStrumPattern(secPatId).steps;
-            const stroke = beatSteps[stepIdx];
-            if (stroke === "D" || stroke === "U") {
-              const dir = stroke === "D" ? "down" : "up";
-              setSweepState((prev) => ({ dir, key: prev.key + 1 }));
-              const soloActiveNow =
-                cfg.trackMode === "solo" ||
-                (cfg.trackMode === "auto" && lastTabIdxRef.current >= 0);
-              if (cfg.enabled && !soloActiveNow) {
+            // Optional Metronome click on quarter-note beats (steps 0, 2, 4, 6; accented on Beat 1)
+            if (cfg.metronomeEnabled && stepIdx % 2 === 0) {
+              void playMetronomeClick(stepIdx === 0, 0.7);
+            }
+
+            const soloActiveNow =
+              cfg.trackMode === "solo" ||
+              (cfg.trackMode === "auto" && lastTabIdxRef.current >= 0);
+
+            if (cfg.playTechnique === "pick") {
+              const pStep = cfg.pickSteps[stepIdx] ?? "-";
+              setSweepState((prev) => ({ dir: null, key: prev.key }));
+              if (pStep !== "-" && !soloActiveNow) {
                 const chordName = transposeChord(curEv.chord, cfg.transpose);
                 const def = getChordDefinition(chordName);
-                // Do NOT pass per-string setState callback during playback (avoids 12 React re-renders per strum!)
-                void strumChord(def, dir, undefined, {
-                  tone: cfg.tone,
-                  effects: cfg.effects,
-                  volume: cfg.volume,
-                });
-              }
-            } else if (stroke === "M") {
-              // Chuck / Mute stroke ("ตบสายหยุดเสียง")
-              setSweepState((prev) => ({ dir: "mute", key: prev.key + 1 }));
-              const soloActiveNow =
-                cfg.trackMode === "solo" ||
-                (cfg.trackMode === "auto" && lastTabIdxRef.current >= 0);
-              if (cfg.enabled && !soloActiveNow) {
-                void playChuckMute({
-                  tone: cfg.tone,
-                  effects: cfg.effects,
-                  volume: cfg.volume,
-                });
+                const accent = stepIdx === 0 ? 1.0 : stepIdx === 4 ? 0.88 : 0.72;
+                if (cfg.enabled && !hasBandScoreRef.current) {
+                  void pluckFingerpickStep(def, pStep, {
+                    tone: cfg.tone,
+                    effects: cfg.effects,
+                    volume: cfg.volume,
+                    accent,
+                  }).then((plucked) => {
+                    if (plucked !== null) setLastPluckedString(plucked);
+                  });
+                } else {
+                  const bassIdx = def.frets.findIndex((f) => f >= 0);
+                  const visIdx =
+                    pStep === "B"
+                      ? bassIdx >= 0
+                        ? bassIdx
+                        : 0
+                      : pStep === "3"
+                      ? 3
+                      : pStep === "2"
+                      ? 4
+                      : 5;
+                  setLastPluckedString(visIdx);
+                }
               }
             } else {
-              // Rest beat: dim the up/down indicator instead of leaving the previous arrow stuck lit
-              setSweepState((prev) => ({ dir: null, key: prev.key }));
+              const secLabel = lineToSection.get(curEv.lineIndex);
+              const secPatId =
+                secLabel && cfg.sectionStrums[secLabel]
+                  ? cfg.sectionStrums[secLabel]
+                  : cfg.fallbackPatternId;
+              const beatSteps = cfg.customSteps ?? getStrumPattern(secPatId).steps;
+              const stroke = beatSteps[stepIdx];
+              if (stroke === "D" || stroke === "U") {
+                const dir = stroke === "D" ? "down" : "up";
+                setSweepState((prev) => ({ dir, key: prev.key + 1 }));
+                if (cfg.enabled && !soloActiveNow && !hasBandScoreRef.current) {
+                  const chordName = transposeChord(curEv.chord, cfg.transpose);
+                  const def = getChordDefinition(chordName);
+                  // Musical MIDI accent: Beat 1 strongest (1.0), Beat 3 medium (0.88), Beat 2/4 (0.76), Upstrokes light (0.65)
+                  const accent =
+                    stepIdx === 0
+                      ? 1.0
+                      : stepIdx === 4
+                      ? 0.88
+                      : stroke === "D"
+                      ? 0.76
+                      : 0.65;
+                  void strumChord(def, dir, undefined, {
+                    tone: cfg.tone,
+                    effects: cfg.effects,
+                    volume: cfg.volume,
+                    accent,
+                    chokePrevious: localStep === 0,
+                  });
+                }
+              } else if (stroke === "M") {
+                // Chuck / Mute stroke ("ตบสายหยุดเสียง" — chokes ringing strings!)
+                setSweepState((prev) => ({ dir: "mute", key: prev.key + 1 }));
+                if (cfg.enabled && !soloActiveNow && !hasBandScoreRef.current) {
+                  void playChuckMute({
+                    tone: cfg.tone,
+                    effects: cfg.effects,
+                    volume: cfg.volume,
+                  });
+                }
+              } else {
+                // Rest beat: dim the up/down indicator instead of leaving the previous arrow stuck lit
+                setSweepState((prev) => ({ dir: null, key: prev.key }));
+              }
             }
           }
         }
@@ -464,6 +565,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     },
     [events, soloTabEvents, lineTimings, lineToSection, msPerMeasure, msPerEighth]
   );
+
+  const hasBandScoreRef = useRef(false);
+  hasBandScoreRef.current = hasBandScore;
 
   // Keep a ref to latest handleTickMs for BackingAudioEngine callback
   const tickRef = useRef(handleTickMs);
@@ -525,10 +629,35 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
         setVocalStemBlob(asset.vocalStemBlob);
         await engine.loadVocalStemBlob(asset.vocalStemBlob);
       }
+
+      if (asset?.musicXmlBlob) {
+        try {
+          const xmlText = await asset.musicXmlBlob.text();
+          const score = parseMusicXmlScore(xmlText);
+          if (!cancelled) {
+            if (score.soloTabEvents.length > 0) {
+              setXmlSoloTabEvents(score.soloTabEvents);
+            }
+            if (score.bandNotes.length > 0) {
+              const bp = new BandScorePlayer();
+              bp.setNotes(score.bandNotes);
+              bandPlayerRef.current = bp;
+              setHasBandScore(true);
+              if (!backingBlob && score.durationMs > 0) {
+                setDurationMs(score.durationMs);
+              }
+            }
+          }
+        } catch {
+          // ignore invalid xml
+        }
+      }
     });
 
     return () => {
       cancelled = true;
+      bandPlayerRef.current?.dispose();
+      bandPlayerRef.current = null;
       engine.dispose();
       engineRef.current = null;
     };
@@ -578,6 +707,19 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
 
   useEffect(() => () => stopVirtualClock(), [stopVirtualClock]);
 
+  // Sync full-band MusicXML AudioContext player with playback & mix mode
+  useEffect(() => {
+    const bp = bandPlayerRef.current;
+    if (!bp || !hasBandScore) return;
+    bp.setVolume(synthVolume);
+    bp.setPlaybackRate(playbackRate);
+    if (isPlaying && synthEnabled) {
+      void bp.play(currentMsRef.current, playbackRate);
+    } else {
+      bp.pause();
+    }
+  }, [isPlaying, synthEnabled, hasBandScore, synthVolume, playbackRate]);
+
   const handleSeekMs = useCallback(
     (ms: number) => {
       const clamped = Math.max(0, Math.min(durationMs || ms, ms));
@@ -587,6 +729,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       if (hasLocalBacking && engineRef.current) {
         engineRef.current.seekMs(clamped);
       }
+      bandPlayerRef.current?.syncClock(clamped);
       tickRef.current(clamped, false);
     },
     [hasLocalBacking, durationMs]
@@ -627,22 +770,59 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
     virtualRafRef.current = requestAnimationFrame(tick);
   }, [hasLocalBacking, playbackRate, loopStartMs, loopEndMs, durationMs]);
 
+  const clearCountIn = useCallback(() => {
+    if (countInTimerRef.current !== null) {
+      window.clearInterval(countInTimerRef.current);
+      countInTimerRef.current = null;
+    }
+    setCountInBeat(null);
+  }, []);
+
+  useEffect(() => () => clearCountIn(), [clearCountIn]);
+
   const pausePlayback = useCallback(() => {
+    clearCountIn();
     if (hasLocalBacking && engineRef.current) {
       engineRef.current.pause();
     }
     stopVirtualClock();
     virtualBaseMsRef.current = currentMsRef.current;
     setIsPlaying(false);
-  }, [hasLocalBacking, stopVirtualClock]);
+  }, [hasLocalBacking, stopVirtualClock, clearCountIn]);
 
   const togglePlay = () => {
-    if (isPlaying) pausePlayback();
-    else void startPlayback();
+    if (isPlaying || countInBeat !== null) {
+      pausePlayback();
+      return;
+    }
+    if (!countInEnabled) {
+      void startPlayback();
+      return;
+    }
+    // Songsterr-style 1-2-3-4 Count-in before playback starts
+    void unlockAudioContext().then(() => {
+      clearCountIn();
+      const beatMs = Math.round((60000 / Math.max(45, song.bpm)) / Math.max(0.5, playbackRate));
+      let beat = 1;
+      setCountInBeat(1);
+      void playMetronomeClick(true, 0.85);
+      countInTimerRef.current = window.setInterval(() => {
+        beat += 1;
+        if (beat <= 4) {
+          setCountInBeat(beat);
+          void playMetronomeClick(false, 0.7);
+        } else {
+          clearCountIn();
+          void startPlayback();
+        }
+      }, beatMs);
+    });
   };
 
   const togglePlayRef = useRef(togglePlay);
   togglePlayRef.current = togglePlay;
+  const seekStartRef = useRef(() => handleSeekMs(loopStartMs ?? 0));
+  seekStartRef.current = () => handleSeekMs(loopStartMs ?? 0);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -659,6 +839,17 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
       if (e.code === "Space") {
         e.preventDefault();
         togglePlayRef.current();
+      } else if (e.code === "Backspace") {
+        e.preventDefault();
+        seekStartRef.current();
+      } else if (e.key === "c" || e.key === "C") {
+        setCountInEnabled((v) => !v);
+      } else if (e.key === "n" || e.key === "N") {
+        setMetronomeEnabled((v) => !v);
+      } else if (e.key === "s" || e.key === "S") {
+        setSimplifyChords((v) => !v);
+      } else if (e.key === "v" || e.key === "V") {
+        setAudioMixMode((m) => (m === "backing" ? "guide" : m === "guide" ? "mix" : "backing"));
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -670,11 +861,19 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const activeEvent = events[activeEventIdx] ?? null;
   const nextEvent = events[activeEventIdx + 1] ?? null;
 
-  const prevChordName = prevEvent ? transposeChord(prevEvent.chord, transpose) : null;
+  const formatPracticeChord = useCallback(
+    (raw: string) => {
+      const transposed = transposeChord(raw, transpose);
+      return simplifyChords ? simplifyChordName(transposed) : transposed;
+    },
+    [transpose, simplifyChords]
+  );
+
+  const prevChordName = prevEvent ? formatPracticeChord(prevEvent.chord) : null;
   const currentChordName = activeEvent
-    ? transposeChord(activeEvent.chord, transpose)
-    : transposeChord(parsed.uniqueChords[0] ?? "C", transpose);
-  const nextChordName = nextEvent ? transposeChord(nextEvent.chord, transpose) : null;
+    ? formatPracticeChord(activeEvent.chord)
+    : formatPracticeChord(parsed.uniqueChords[0] ?? "C");
+  const nextChordName = nextEvent ? formatPracticeChord(nextEvent.chord) : null;
 
   const prevChordDef = useMemo(
     () => (prevChordName ? getChordDefinition(prevChordName) : null),
@@ -820,22 +1019,8 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             </div>
           </div>
 
-          {/* Center (Desktop): Play Button + 1-Tap Track Mode Switch */}
+          {/* Center (Desktop): 1-Tap Track Mode Switch (Play button lives in Sticky Bottom Player Bar) */}
           <div className="hidden lg:flex items-center gap-2">
-            <button
-              type="button"
-              onClick={togglePlay}
-              className="cursor-pointer inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
-              title="เล่น / หยุด (Spacebar)"
-            >
-              {isPlaying ? (
-                <Pause className="h-3.5 w-3.5 fill-current" />
-              ) : (
-                <Play className="h-3.5 w-3.5 fill-current" />
-              )}
-              {isPlaying ? "หยุด" : "เล่นเพลง"}
-            </button>
-
             <div className="flex items-center rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-1 text-xs">
               {(
                 [
@@ -999,49 +1184,135 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             <div className="hidden md:block pt-0.5 space-y-1">
               <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-zinc-500">จังหวะดีด</span>
-                  {activeSectionLabel && (
-                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                      {activeSectionLabel}
-                    </span>
-                  )}
-                  <select
-                    value={effectiveSectionPatternId}
-                    onChange={(e) => {
-                      const nextPat = e.target.value as StrumPatternId;
-                      setCustomSteps(null);
-                      if (activeSectionLabel) {
-                        const updated = { ...sectionStrums, [activeSectionLabel]: nextPat };
-                        setSectionStrums(updated);
-                        void persistSongPatch({ sectionStrums: updated });
-                      } else {
-                        setStrumPatternId(nextPat);
-                        void persistSongPatch({ strumPattern: nextPat });
-                      }
-                    }}
-                    aria-label="เลือกจังหวะดีด"
-                    className="cursor-pointer rounded border border-white/10 bg-[#0e1013] px-2 py-0.5 text-[11px] font-medium text-stone-200 focus:border-amber-500 focus:outline-none"
-                  >
-                    {Object.values(STRUM_PATTERNS).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </select>
-                  {customSteps && (
+                  <div className="flex items-center rounded border border-white/10 bg-[#0b0c0e] p-0.5 text-[10px]">
                     <button
                       type="button"
-                      onClick={() => setCustomSteps(null)}
-                      className="cursor-pointer text-[10px] text-amber-400 hover:underline"
+                      onClick={() => setPlayTechnique("strum")}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                        playTechnique === "strum"
+                          ? "bg-amber-500 text-zinc-950"
+                          : "text-zinc-400 hover:text-stone-200"
+                      }`}
                     >
-                      รีเซ็ต
+                      ดีดคอร์ด
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setPlayTechnique("pick")}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors ${
+                        playTechnique === "pick"
+                          ? "bg-sky-500 text-zinc-950"
+                          : "text-zinc-400 hover:text-stone-200"
+                      }`}
+                    >
+                      เกา (Picking)
+                    </button>
+                  </div>
+
+                  {playTechnique === "strum" ? (
+                    <>
+                      {activeSectionLabel && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                          {activeSectionLabel}
+                        </span>
+                      )}
+                      <select
+                        value={effectiveSectionPatternId}
+                        onChange={(e) => {
+                          const nextPat = e.target.value as StrumPatternId;
+                          setCustomSteps(null);
+                          if (activeSectionLabel) {
+                            const updated = { ...sectionStrums, [activeSectionLabel]: nextPat };
+                            setSectionStrums(updated);
+                            void persistSongPatch({ sectionStrums: updated });
+                          } else {
+                            setStrumPatternId(nextPat);
+                            void persistSongPatch({ strumPattern: nextPat });
+                          }
+                        }}
+                        aria-label="เลือกจังหวะดีด"
+                        className="cursor-pointer rounded border border-white/10 bg-[#0e1013] px-2 py-0.5 text-[11px] font-medium text-stone-200 focus:border-amber-500 focus:outline-none"
+                      >
+                        {Object.values(STRUM_PATTERNS).map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                      {customSteps && (
+                        <button
+                          type="button"
+                          onClick={() => setCustomSteps(null)}
+                          className="cursor-pointer text-[10px] text-amber-400 hover:underline"
+                        >
+                          รีเซ็ต
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <select
+                        value={fingerpickPatternId}
+                        onChange={(e) => {
+                          setFingerpickPatternId(e.target.value as FingerpickPatternId);
+                          setCustomPickSteps(null);
+                        }}
+                        aria-label="เลือกรูปแบบการเกา"
+                        className="cursor-pointer rounded border border-sky-500/35 bg-[#0e1013] px-2 py-0.5 text-[11px] font-medium text-sky-200 focus:border-sky-400 focus:outline-none"
+                      >
+                        {Object.values(FINGERPICK_PATTERNS).map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                      {customPickSteps && (
+                        <button
+                          type="button"
+                          onClick={() => setCustomPickSteps(null)}
+                          className="cursor-pointer text-[10px] text-sky-400 hover:underline"
+                        >
+                          รีเซ็ต
+                        </button>
+                      )}
+                    </>
                   )}
+
+                  {/* 1x (8th-note) vs 2x (16th-note groove for songs like Som San) */}
+                  <div
+                    className="flex items-center rounded border border-white/10 bg-[#0b0c0e] p-0.5 font-mono text-[10px]"
+                    title="1x = จังหวะ 8th ปกติ · 2x = จังหวะ 16th กระชับ (เหมาะกับเพลงอย่าง ซมซาน)"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setStrumSubdivision(1)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 font-semibold transition-colors ${
+                        strumSubdivision === 1
+                          ? "bg-[#232730] text-amber-300"
+                          : "text-zinc-500 hover:text-zinc-300"
+                      }`}
+                    >
+                      1x
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStrumSubdivision(2)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 font-semibold transition-colors ${
+                        strumSubdivision === 2
+                          ? "bg-amber-500 text-zinc-950"
+                          : "text-zinc-500 hover:text-zinc-300"
+                      }`}
+                    >
+                      2x
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-mono text-[10px] text-zinc-500 hidden sm:inline">
-                    {isPlaying
+                    {playTechnique === "pick"
+                      ? "คลิกช่องเพื่อเปลี่ยนสายที่เกา (เบส/สาย3/สาย2/สาย1/คู่/พัก)"
+                      : isPlaying
                       ? activeSteps[currentStepIdx] === "D"
                         ? "↓ ดีดลง"
                         : activeSteps[currentStepIdx] === "U"
@@ -1087,230 +1358,66 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
               </div>
 
               <div className="grid grid-cols-8 gap-1">
-                {activeSteps.map((stroke, idx) => {
-                  const active = isPlaying && idx === currentStepIdx;
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => handleCycleBeatStep(idx)}
-                      title="คลิกเพื่อเปลี่ยนจังหวะ (↓ → ↑ → พัก)"
-                      className={`cursor-pointer flex items-center justify-center gap-1.5 rounded-md py-1 font-mono transition-colors duration-75 ${
-                        active
-                          ? "bg-emerald-500 text-zinc-950 font-bold"
-                          : stroke === "-"
-                          ? "bg-[#0e1013] text-zinc-600 border border-white/[0.04] hover:border-white/20"
-                          : "bg-[#1b1e24] text-stone-200 border border-white/[0.06] hover:border-amber-500/40"
-                      }`}
-                    >
-                      <span className="text-xs leading-none font-bold">
-                        {strokeSymbol(stroke)}
-                      </span>
-                      <span className="text-[10px] opacity-70 tabular-nums">
-                        {idx % 2 === 0 ? idx / 2 + 1 : "&"}
-                      </span>
-                    </button>
-                  );
-                })}
+                {playTechnique === "pick"
+                  ? activePickSteps.map((step, idx) => {
+                      const active = isPlaying && idx === currentStepIdx;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleCyclePickStep(idx)}
+                          title="คลิกเพื่อเปลี่ยนสายที่เกา (เบส → สาย3 → สาย2 → สาย1 → คู่ → พัก)"
+                          className={`cursor-pointer flex items-center justify-center gap-1 rounded-md py-1 font-mono transition-colors duration-75 ${
+                            active
+                              ? "bg-sky-400 text-zinc-950 font-bold"
+                              : step === "-"
+                              ? "bg-[#0e1013] text-zinc-600 border border-white/[0.04] hover:border-white/20"
+                              : "bg-[#1b1e24] text-sky-200 border border-sky-500/20 hover:border-sky-400/50"
+                          }`}
+                        >
+                          <span className="text-[11px] leading-none font-bold">
+                            {pickStepLabel(step)}
+                          </span>
+                          <span className="text-[9px] opacity-65 tabular-nums">
+                            {idx % 2 === 0 ? idx / 2 + 1 : "&"}
+                          </span>
+                        </button>
+                      );
+                    })
+                  : activeSteps.map((stroke, idx) => {
+                      const active = isPlaying && idx === currentStepIdx;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleCycleBeatStep(idx)}
+                          title="คลิกเพื่อเปลี่ยนจังหวะ (↓ → ↑ → × ตบ → พัก)"
+                          className={`cursor-pointer flex items-center justify-center gap-1.5 rounded-md py-1 font-mono transition-colors duration-75 ${
+                            active
+                              ? "bg-emerald-500 text-zinc-950 font-bold"
+                              : stroke === "-"
+                              ? "bg-[#0e1013] text-zinc-600 border border-white/[0.04] hover:border-white/20"
+                              : "bg-[#1b1e24] text-stone-200 border border-white/[0.06] hover:border-amber-500/40"
+                          }`}
+                        >
+                          <span className="text-xs leading-none font-bold">
+                            {strokeSymbol(stroke)}
+                          </span>
+                          <span className="text-[10px] opacity-70 tabular-nums">
+                            {idx % 2 === 0 ? idx / 2 + 1 : "&"}
+                          </span>
+                        </button>
+                      );
+                    })}
               </div>
             </div>
           )}
         </section>
 
-        {/* SECONDARY STAGE: Transport Bar + Multi-Line Smooth Fading Karaoke Lyrics */}
+        {/* SECONDARY STAGE: Multi-Line Smooth Fading Karaoke Lyrics (Transport moved to Sticky Bottom Bar) */}
         <section className="studio-surface rounded-2xl overflow-hidden">
-          {/* Integrated Studio Transport Bar */}
-          <div className="border-b border-white/[0.08] bg-[#101216] px-3 py-2 space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={togglePlay}
-                  className="cursor-pointer inline-flex h-10 items-center gap-2 rounded-lg bg-amber-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
-                >
-                  {isPlaying ? (
-                    <Pause className="h-4 w-4 fill-current" />
-                  ) : (
-                    <Play className="h-4 w-4 fill-current" />
-                  )}
-                  {isPlaying ? "หยุด" : "เล่นเพลง"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekMs(loopStartMs ?? 0)}
-                  className="cursor-pointer inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white transition-colors"
-                  title="เริ่มใหม่"
-                  aria-label="เริ่มใหม่"
-                >
-                  <RotateCcw className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (loopStartMs !== null || loopEndMs !== null) {
-                      setLoopStartMs(null);
-                      setLoopEndMs(null);
-                      setLoopSelectMode("idle");
-                    } else {
-                      setLoopSelectMode("pick-a");
-                    }
-                  }}
-                  className={`cursor-pointer inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
-                    loopSelectMode !== "idle" || loopEndMs !== null
-                      ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
-                      : "border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white"
-                  }`}
-                >
-                  <Repeat className="h-3.5 w-3.5" />
-                  {loopSelectMode === "pick-a"
-                    ? "เลือก A"
-                    : loopSelectMode === "pick-b"
-                    ? "เลือก B"
-                    : loopEndMs !== null
-                    ? "Loop A–B"
-                    : "A–B"}
-                </button>
-                {hasLocalBacking && events.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={autoSyncing}
-                    onClick={() => void handleAutoSyncInStudio()}
-                    className="cursor-pointer inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition-colors"
-                    title="วิเคราะห์เสียง MP3 (Chroma Alignment) เพื่อซิงก์คอร์ดกับเพลงอัตโนมัติ"
-                  >
-                    {autoSyncing ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                    {autoSyncing ? "กำลังซิงก์..." : autoSyncBadge ?? "Auto-Sync"}
-                  </button>
-                )}
-                {prevEventsBeforeAutoSync && !autoSyncing && (
-                  <button
-                    type="button"
-                    onClick={() => void handleUndoAutoSync()}
-                    className="cursor-pointer inline-flex h-10 items-center gap-1 rounded-lg border border-white/10 bg-[#181b21] px-2.5 text-xs text-zinc-400 hover:text-white transition-colors"
-                    title="ย้อนกลับเวลาคอร์ดก่อน Auto-Sync"
-                  >
-                    <Undo2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3 text-xs">
-                <div className="hidden md:flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-0.5 font-mono">
-                  <button
-                    type="button"
-                    onClick={() => setTranspose((t) => Math.max(-11, t - 1))}
-                    className="cursor-pointer rounded px-2 py-1 text-zinc-400 hover:text-white"
-                    title="ลดคีย์"
-                  >
-                    −
-                  </button>
-                  <span className="px-1.5 text-amber-400 font-semibold tabular-nums">
-                    {transpose === 0 ? "Key 0" : transpose > 0 ? `+${transpose}` : transpose}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setTranspose((t) => Math.min(11, t + 1))}
-                    className="cursor-pointer rounded px-2 py-1 text-zinc-400 hover:text-white"
-                    title="เพิ่มคีย์"
-                  >
-                    +
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTranspose((t) => (t === -2 ? 0 : -2))}
-                    className={`cursor-pointer ml-1 rounded-md px-2 py-1 font-sans text-[11px] font-medium transition-colors ${
-                      transpose === -2
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : "text-zinc-400 hover:text-stone-200"
-                    }`}
-                    title="โหมดคอร์ดง่ายไม่ทาบ (Key G / หนีบ Capo ช่อง 2 เล่นกับ MP3 เดิมได้)"
-                  >
-                    คอร์ดง่าย (Capo 2)
-                  </button>
-                </div>
-
-                <div className="flex rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-0.5 font-mono">
-                  {[0.5, 0.75, 0.85, 1.0].map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      onClick={() => setPlaybackRate(r)}
-                      className={`cursor-pointer rounded-md px-2.5 py-1 transition-colors ${
-                        playbackRate === r
-                          ? "bg-[#232730] text-amber-400 font-semibold"
-                          : "text-zinc-400 hover:text-stone-200"
-                      }`}
-                    >
-                      {r}x
-                    </button>
-                  ))}
-                </div>
-
-                {hasLocalBacking && (
-                  <div className="hidden sm:flex items-center gap-2 pl-3 border-l border-white/10">
-                    <Sliders className="h-3.5 w-3.5 text-zinc-400" />
-                    <span className="text-zinc-400">ตัดเสียงร้อง</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={vocalCut}
-                      onChange={(e) => setVocalCut(parseFloat(e.target.value))}
-                      aria-label="ระดับการตัดเสียงร้อง"
-                      className="studio-range w-20"
-                    />
-                    <span className="font-mono text-stone-300 tabular-nums w-8">
-                      {Math.round(vocalCut * 100)}%
-                    </span>
-                    {vocalStemBlob && (
-                      <>
-                        <span className="text-zinc-400 ml-1">เสียงร้อง</span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.05}
-                          value={vocalStemMix}
-                          onChange={(e) => setVocalStemMix(parseFloat(e.target.value))}
-                          aria-label="ระดับเสียงร้อง"
-                          className="studio-range w-16"
-                        />
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* 60fps DOM-driven Scrubber */}
-            <div className="flex items-center gap-3">
-              <span className="font-mono text-xs text-stone-300 tabular-nums w-11">
-                {formatTime(displaySec * 1000)}
-              </span>
-              <input
-                ref={scrubberRef}
-                type="range"
-                min={0}
-                max={Math.max(1000, Math.round(durationMs))}
-                step={100}
-                defaultValue={0}
-                onChange={(e) => handleSeekMs(parseInt(e.target.value, 10))}
-                aria-label="ตำแหน่งเวลาเพลง"
-                className="studio-range flex-1"
-              />
-              <span className="font-mono text-xs text-zinc-500 tabular-nums w-11 text-right">
-                {formatTime(durationMs)}
-              </span>
-            </div>
-          </div>
-
           <div
-            className="relative h-[44vh] min-h-[280px] sm:h-[40vh] sm:min-h-[320px] lg:h-[360px] overflow-y-auto px-3 sm:px-8 py-4 sm:py-6 scroll-smooth"
+            className="relative h-[46vh] min-h-[290px] sm:h-[44vh] sm:min-h-[340px] lg:h-[410px] overflow-y-auto px-3 sm:px-8 py-4 sm:py-6 scroll-smooth"
             style={{
               maskImage:
                 "linear-gradient(to bottom, transparent 0%, black 7%, black 92%, transparent 100%)",
@@ -1364,7 +1471,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                           : undefined;
                         const isCurrentPill = ev?.id === activeEvent?.id;
                         const displayChord = seg.chord
-                          ? transposeChord(seg.chord, transpose)
+                          ? formatPracticeChord(seg.chord)
                           : null;
 
                         if (isChordOnlyLine) {
@@ -1678,6 +1785,245 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
           );
         })()}
       </main>
+
+      {/* UNIFIED STICKY BOTTOM PLAYER BAR */}
+      <div className="sticky bottom-0 z-30 border-t border-white/[0.08] bg-[#101216]/95 backdrop-blur-md">
+        <div className="mx-auto max-w-[1440px] px-2 sm:px-3 py-1.5 space-y-1.5">
+          {/* 60fps DOM-driven Scrubber */}
+          <div className="flex items-center gap-2.5">
+            <span className="font-mono text-[11px] text-stone-300 tabular-nums w-10">
+              {formatTime(displaySec * 1000)}
+            </span>
+            <input
+              ref={scrubberRef}
+              type="range"
+              min={0}
+              max={Math.max(1000, Math.round(durationMs))}
+              step={100}
+              defaultValue={0}
+              onChange={(e) => handleSeekMs(parseInt(e.target.value, 10))}
+              aria-label="ตำแหน่งเวลาเพลง"
+              className="studio-range flex-1"
+            />
+            <span className="font-mono text-[11px] text-zinc-500 tabular-nums w-10 text-right">
+              {formatTime(durationMs)}
+            </span>
+          </div>
+
+          {/* Controls Row */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={togglePlay}
+                className="cursor-pointer inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs sm:text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
+                title="เล่น / หยุด (Spacebar)"
+              >
+                {countInBeat !== null ? (
+                  <span className="font-mono text-sm font-extrabold tabular-nums">
+                    นับ {countInBeat}
+                  </span>
+                ) : isPlaying ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5 fill-current" />
+                    หยุด
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    เล่นเพลง
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSeekMs(loopStartMs ?? 0)}
+                className="cursor-pointer inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white transition-colors"
+                title="เริ่มใหม่ (Backspace)"
+                aria-label="เริ่มใหม่"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setCountInEnabled((v) => !v)}
+                className={`cursor-pointer inline-flex h-9 items-center rounded-lg border px-2 text-xs font-medium transition-colors ${
+                  countInEnabled
+                    ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                    : "border-white/10 bg-[#181b21] text-zinc-400 hover:text-white"
+                }`}
+                title="นับ 1-2-3-4 ก่อนเข้าเพลง (คีย์ลัด C)"
+              >
+                <span className="font-mono">1-4</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMetronomeEnabled((v) => !v)}
+                className={`cursor-pointer inline-flex h-9 items-center rounded-lg border px-2 text-xs font-medium transition-colors ${
+                  metronomeEnabled
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                    : "border-white/10 bg-[#181b21] text-zinc-400 hover:text-white"
+                }`}
+                title="เปิด/ปิดเสียงคลิกจังหวะ Metronome (คีย์ลัด N)"
+              >
+                คลิก
+              </button>
+              <button
+                type="button"
+                onClick={() => setSimplifyChords((v) => !v)}
+                className={`cursor-pointer hidden sm:inline-flex h-9 items-center rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  simplifyChords
+                    ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                    : "border-white/10 bg-[#181b21] text-zinc-400 hover:text-white"
+                }`}
+                title="ย่อคอร์ดยากเป็นคอร์ดพื้นฐาน เช่น D7→D, Asus2→A, Am/E→Am (คีย์ลัด S)"
+              >
+                คอร์ดง่าย
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (loopStartMs !== null || loopEndMs !== null) {
+                    setLoopStartMs(null);
+                    setLoopEndMs(null);
+                    setLoopSelectMode("idle");
+                  } else {
+                    setLoopSelectMode("pick-a");
+                  }
+                }}
+                className={`cursor-pointer inline-flex h-9 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  loopSelectMode !== "idle" || loopEndMs !== null
+                    ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                    : "border-white/10 bg-[#181b21] text-zinc-300 hover:border-white/20 hover:text-white"
+                }`}
+              >
+                <Repeat className="h-3.5 w-3.5" />
+                {loopSelectMode === "pick-a"
+                  ? "เลือก A"
+                  : loopSelectMode === "pick-b"
+                  ? "เลือก B"
+                  : loopEndMs !== null
+                  ? "Loop A–B"
+                  : "A–B"}
+              </button>
+              {hasLocalBacking && events.length > 0 && (
+                <button
+                  type="button"
+                  disabled={autoSyncing}
+                  onClick={() => void handleAutoSyncInStudio()}
+                  className="cursor-pointer inline-flex h-9 items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition-colors"
+                  title="วิเคราะห์เสียง MP3 (Chroma Alignment) เพื่อซิงก์คอร์ดกับเพลงอัตโนมัติ"
+                >
+                  {autoSyncing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {autoSyncing ? "กำลังซิงก์..." : autoSyncBadge ?? "Auto-Sync"}
+                </button>
+              )}
+              {prevEventsBeforeAutoSync && !autoSyncing && (
+                <button
+                  type="button"
+                  onClick={() => void handleUndoAutoSync()}
+                  className="cursor-pointer inline-flex h-9 items-center rounded-lg border border-white/10 bg-[#181b21] px-2 text-xs text-zinc-400 hover:text-white transition-colors"
+                  title="ย้อนกลับเวลาคอร์ดก่อน Auto-Sync"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="hidden md:flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-0.5 font-mono">
+                <button
+                  type="button"
+                  onClick={() => setTranspose((t) => Math.max(-11, t - 1))}
+                  className="cursor-pointer rounded px-1.5 py-1 text-zinc-400 hover:text-white"
+                  title="ลดคีย์"
+                >
+                  −
+                </button>
+                <span className="px-1 text-amber-400 font-semibold tabular-nums">
+                  {transpose === 0 ? "Key 0" : transpose > 0 ? `+${transpose}` : transpose}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTranspose((t) => Math.min(11, t + 1))}
+                  className="cursor-pointer rounded px-1.5 py-1 text-zinc-400 hover:text-white"
+                  title="เพิ่มคีย์"
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTranspose((t) => (t === -2 ? 0 : -2))}
+                  className={`cursor-pointer ml-0.5 rounded-md px-2 py-1 font-sans text-[11px] font-medium transition-colors ${
+                    transpose === -2
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-zinc-400 hover:text-stone-200"
+                  }`}
+                  title="โหมดคอร์ดง่ายไม่ทาบ (Key G / หนีบ Capo ช่อง 2 เล่นกับ MP3 เดิมได้)"
+                >
+                  Capo 2
+                </button>
+              </div>
+
+              <div className="flex rounded-lg border border-white/[0.08] bg-[#0b0c0e] p-0.5 font-mono">
+                {[0.5, 0.75, 0.85, 1.0].map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setPlaybackRate(r)}
+                    className={`cursor-pointer rounded-md px-2 py-1 transition-colors ${
+                      playbackRate === r
+                        ? "bg-[#232730] text-amber-400 font-semibold"
+                        : "text-zinc-400 hover:text-stone-200"
+                    }`}
+                  >
+                    {r}x
+                  </button>
+                ))}
+              </div>
+
+              {hasLocalBacking && (
+                <div className="hidden lg:flex items-center gap-1.5 pl-2 border-l border-white/10">
+                  <Sliders className="h-3.5 w-3.5 text-zinc-400" />
+                  <span className="text-zinc-400">ตัดเสียงร้อง</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={vocalCut}
+                    onChange={(e) => setVocalCut(parseFloat(e.target.value))}
+                    aria-label="ระดับการตัดเสียงร้อง"
+                    className="studio-range w-16"
+                  />
+                  <span className="font-mono text-stone-300 tabular-nums w-7">
+                    {Math.round(vocalCut * 100)}%
+                  </span>
+                  {vocalStemBlob && (
+                    <>
+                      <span className="text-zinc-400 ml-1">ร้อง</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={vocalStemMix}
+                        onChange={(e) => setVocalStemMix(parseFloat(e.target.value))}
+                        aria-label="ระดับเสียงร้อง"
+                        className="studio-range w-14"
+                      />
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
 
       <AppFooter onOpenAbout={() => setAboutOpen(true)} />
       <AboutGuideModal open={aboutOpen} onClose={() => setAboutOpen(false)} />

@@ -48,9 +48,17 @@ import {
   duplicateSong,
   listSongs,
   saveBackingTrack,
+  saveMidiTrack,
+  saveMusicXmlTrack,
   saveVocalStem,
   updateSong,
 } from "@/lib/local-db";
+import {
+  alignLyricsToMusicXmlChords,
+  buildChordTextFromXmlChords,
+  parseMusicXmlScore,
+  parseSongMetaFromFilename,
+} from "@/lib/musicxml-parser";
 import { withBasePath } from "@/lib/asset-path";
 import { extractWaveformPeaks, type WaveformData } from "@/lib/audio/backing-engine";
 import { analyzeAudioFile } from "@/lib/audio/audio-analyzer";
@@ -162,6 +170,10 @@ export function SongManagerClient() {
   const [backingBlob, setBackingBlob] = useState<Blob | null>(null);
   const [backingName, setBackingName] = useState<string>("");
   const [vocalName, setVocalName] = useState<string>("");
+  const [musicXmlName, setMusicXmlName] = useState<string>("");
+  const [musicXmlSummary, setMusicXmlSummary] = useState<string>("");
+  const [midiName, setMidiName] = useState<string>("");
+  const [importingXml, setImportingXml] = useState(false);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
   const [decodingAudio, setDecodingAudio] = useState(false);
 
@@ -222,6 +234,9 @@ export function SongManagerClient() {
       }
 
       if (cancelled) return;
+      setMusicXmlName(asset?.musicXmlName ?? "");
+      setMusicXmlSummary("");
+      setMidiName(asset?.midiName ?? "");
       if (blob) {
         setBackingBlob(blob);
         setBackingName(name || "Local Backing Track");
@@ -622,6 +637,7 @@ export function SongManagerClient() {
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file || !selectedId) return;
 
     const nextType: MediaType = file.type.startsWith("video/")
@@ -705,6 +721,7 @@ export function SongManagerClient() {
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file || !selectedId) return;
     await saveVocalStem(selectedId, file, file.name);
     setVocalName(file.name);
@@ -728,6 +745,312 @@ export function SongManagerClient() {
       }
     } else {
       setStatusMsg(`บันทึก Vocal Stem (${file.name}) สำหรับ A/B Compare แล้ว`);
+    }
+  };
+
+  const handleMusicXmlUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !selectedId) return;
+
+    setImportingXml(true);
+    setStatusMsg(`กำลังอ่านสกอร์ MusicXML "${file.name}"...`);
+    try {
+      const xmlText = await file.text();
+      const score = parseMusicXmlScore(xmlText);
+
+      await saveMusicXmlTrack(selectedId, file, file.name);
+      setMusicXmlName(file.name);
+      setBpm(score.bpm);
+
+      let nextRawText = rawChordText;
+      let nextEvents = parsed.chordEvents;
+      let alignNote = "";
+
+      const hasExistingLyrics =
+        parsed.chordEvents.length > 0 &&
+        rawChordText.trim() !== DEFAULT_TEMPLATE.trim();
+
+      if (hasExistingLyrics && score.rhythmChords.length > 0) {
+        const { aligned, matchedCount } = alignLyricsToMusicXmlChords(
+          parsed.chordEvents,
+          score.rhythmChords,
+          score.durationMs
+        );
+        nextEvents = aligned;
+        setChordEvents(aligned);
+        alignNote = ` · ซิงก์คอร์ด+เนื้อเพลงแล้ว ${matchedCount}/${aligned.length} จุด`;
+      } else if (score.rhythmChords.length > 0) {
+        nextRawText = buildChordTextFromXmlChords(score.rhythmChords, score.lyrics);
+        setRawChordText(nextRawText);
+        const reparsed = parseChordSheet(nextRawText, score.bpm);
+        nextEvents = reparsed.chordEvents.map((ev, idx) => ({
+          ...ev,
+          timestampMs: score.rhythmChords[idx]?.timestampMs ?? ev.timestampMs,
+        }));
+        setChordEvents(nextEvents);
+        alignNote = ` · สร้างคอร์ดจากสกอร์ ${nextEvents.length} จุด`;
+      }
+
+      const summary = `${score.bpm} BPM · ${score.parts.length} แทร็ก · โซโล่ ${score.soloTabEvents.length} โน้ต${alignNote}`;
+      setMusicXmlSummary(summary);
+
+      const reparsedForSave = parseChordSheet(nextRawText, score.bpm, nextEvents);
+      const patch = {
+        title,
+        artist: artist || null,
+        bpm: score.bpm,
+        transpose,
+        strumPattern,
+        sectionStrums,
+        rawChordText: nextRawText,
+        uniqueChords: reparsedForSave.uniqueChords,
+        chordEvents: nextEvents,
+        mediaType,
+        youtubeUrl: null,
+      };
+      const updated = user
+        ? await updateCloudSong(user.uid, selectedId, patch)
+        : await updateSong(selectedId, patch);
+      if (updated) {
+        setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      }
+      setStatusMsg(`นำเข้า MusicXML สำเร็จ (${summary})`);
+    } catch (err) {
+      setStatusMsg(
+        err instanceof Error ? err.message : "อ่านไฟล์ MusicXML ไม่สำเร็จ"
+      );
+    } finally {
+      setImportingXml(false);
+    }
+  };
+
+  const handleMidiUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !selectedId) return;
+    await saveMidiTrack(selectedId, file, file.name);
+    setMidiName(file.name);
+    setStatusMsg(`บันทึกไฟล์ MIDI "${file.name}" ลงเครื่องแล้ว`);
+  };
+
+  // Batch import multiple MP3 + MusicXML + MIDI files (e.g. entire RAW_SONG folder at once)
+  const handleBatchImportFiles = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const fileList = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (fileList.length === 0) return;
+
+    type SongBundle = {
+      title: string;
+      artist: string;
+      pairKey: string;
+      mp3?: File;
+      xml?: File;
+      mid?: File;
+    };
+
+    const bundles = new Map<string, SongBundle>();
+    for (const file of fileList) {
+      const lower = file.name.toLowerCase();
+      const meta = parseSongMetaFromFilename(file.name);
+      if (meta.isDuplicateCopy || !meta.pairKey) continue;
+
+      const existing = bundles.get(meta.pairKey) ?? {
+        title: meta.title,
+        artist: meta.artist,
+        pairKey: meta.pairKey,
+      };
+      if (!existing.artist && meta.artist) existing.artist = meta.artist;
+
+      if (lower.endsWith(".musicxml") || lower.endsWith(".xml")) {
+        // Prefer larger/richer XML if two versions exist (e.g. newer multi-track export)
+        if (!existing.xml || file.size > existing.xml.size) {
+          existing.xml = file;
+        }
+      } else if (lower.endsWith(".mp3") || lower.endsWith(".wav") || lower.endsWith(".mp4")) {
+        if (!existing.mp3 || file.size > existing.mp3.size) {
+          existing.mp3 = file;
+        }
+      } else if (lower.endsWith(".mid") || lower.endsWith(".midi")) {
+        existing.mid = file;
+      }
+      bundles.set(meta.pairKey, existing);
+    }
+
+    const list = Array.from(bundles.values()).filter((b) => b.xml || b.mp3);
+    if (list.length === 0) {
+      setStatusMsg("ไม่พบไฟล์ .mp3 หรือ .musicxml ที่นำเข้าได้");
+      return;
+    }
+
+    setSaving(true);
+    setLibraryOpen(false);
+    let currentSongs = [...songs];
+    let createdCount = 0;
+    let updatedCount = 0;
+    let failedCount = 0;
+    let lastSongId = selectedId;
+
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i];
+        setStatusMsg(
+          `กำลังนำเข้า ${i + 1}/${list.length}: ${b.title}${b.artist ? ` (${b.artist})` : ""}...`
+        );
+        try {
+
+        const matchSong = currentSongs.find(
+          (s) => parseSongMetaFromFilename(s.title).pairKey === b.pairKey
+        );
+
+        let scoreBpm = matchSong?.bpm ?? 90;
+        let parsedScore: ReturnType<typeof parseMusicXmlScore> | null = null;
+        if (b.xml) {
+          try {
+            parsedScore = parseMusicXmlScore(await b.xml.text());
+            scoreBpm = parsedScore.bpm;
+          } catch {
+            parsedScore = null;
+          }
+        }
+
+        let nextRawText = matchSong?.rawChordText ?? "";
+        let nextStrum: StrumPatternId =
+          ((matchSong?.strumPattern as StrumPatternId) || "pop");
+
+        // Fetch lyrics + chords from web via Gemini Search if missing and XML has no embedded lyrics
+        const hasRealLyrics =
+          nextRawText.trim().length > 20 &&
+          nextRawText.trim() !== DEFAULT_TEMPLATE.trim();
+
+        if (!hasRealLyrics) {
+          if (parsedScore && parsedScore.lyrics.length >= 12) {
+            nextRawText = buildChordTextFromXmlChords(
+              parsedScore.rhythmChords,
+              parsedScore.lyrics
+            );
+          } else if (firebaseConfigured) {
+            setStatusMsg(
+              `กำลังนำเข้า ${i + 1}/${list.length}: ${b.title} (ค้นหาเนื้อเพลง + คอร์ด)...`
+            );
+            try {
+              const aiRes = await generateChordsWithAI({
+                title: b.title,
+                artist: b.artist || undefined,
+                bpm: scoreBpm,
+              });
+              nextRawText = aiRes.rawChordText;
+              nextStrum = aiRes.strumPattern;
+            } catch {
+              // fallback below
+            }
+          }
+          if (!nextRawText.trim()) {
+            nextRawText = parsedScore
+              ? buildChordTextFromXmlChords(parsedScore.rhythmChords, parsedScore.lyrics)
+              : DEFAULT_TEMPLATE;
+          }
+        }
+
+        const reparsed = parseChordSheet(
+          nextRawText,
+          scoreBpm,
+          matchSong?.chordEvents ?? []
+        );
+        let finalEvents = reparsed.chordEvents;
+        if (parsedScore && parsedScore.rhythmChords.length > 0 && finalEvents.length > 0) {
+          const { aligned } = alignLyricsToMusicXmlChords(
+            finalEvents,
+            parsedScore.rhythmChords,
+            parsedScore.durationMs
+          );
+          finalEvents = aligned;
+        }
+
+        let savedSong: Song | null = null;
+        if (matchSong) {
+          const patch = {
+            title: matchSong.title,
+            artist: matchSong.artist || b.artist || null,
+            bpm: scoreBpm,
+            strumPattern: nextStrum,
+            rawChordText: nextRawText,
+            uniqueChords: reparsed.uniqueChords,
+            chordEvents: finalEvents,
+            mediaType: b.mp3 ? ("local-audio" as MediaType) : matchSong.mediaType,
+          };
+          savedSong = user
+            ? await updateCloudSong(user.uid, matchSong.id, patch)
+            : await updateSong(matchSong.id, patch);
+          if (savedSong) {
+            updatedCount++;
+            currentSongs = currentSongs.map((s) => (s.id === savedSong!.id ? savedSong! : s));
+          }
+        } else {
+          const payload = {
+            title: b.title,
+            artist: b.artist || null,
+            bpm: scoreBpm,
+            transpose: 0,
+            strumPattern: nextStrum,
+            rawChordText: nextRawText,
+            uniqueChords: reparsed.uniqueChords,
+            chordEvents: finalEvents,
+            mediaType: b.mp3 ? ("local-audio" as MediaType) : ("none" as MediaType),
+            youtubeUrl: null,
+          };
+          savedSong = user
+            ? await createCloudSong(user.uid, payload)
+            : await createSong(payload);
+          createdCount++;
+          currentSongs = [savedSong, ...currentSongs];
+        }
+
+        if (savedSong) {
+          lastSongId = savedSong.id;
+          if (b.mp3) {
+            await saveBackingTrack(
+              savedSong.id,
+              b.mp3,
+              b.mp3.name,
+              b.mp3.type || "audio/mpeg"
+            );
+            if (user) {
+              try {
+                await uploadBackingTrackToCloud(user.uid, savedSong.id, b.mp3);
+              } catch {
+                // Local IndexedDB still has the MP3
+              }
+            }
+          }
+          if (b.xml) {
+            await saveMusicXmlTrack(savedSong.id, b.xml, b.xml.name);
+          }
+          if (b.mid) {
+            await saveMidiTrack(savedSong.id, b.mid, b.mid.name);
+          }
+        }
+        } catch (songErr) {
+          failedCount++;
+          console.error(`[Batch Import] Failed on "${b.title}":`, songErr);
+        }
+      }
+
+      setSongs(currentSongs);
+      if (lastSongId) setSelectedId(lastSongId);
+      setStatusMsg(
+        `นำเข้าเสร็จแล้ว: สร้างใหม่ ${createdCount} · อัปเดต ${updatedCount}${
+          failedCount > 0 ? ` · ไม่สำเร็จ ${failedCount}` : ""
+        }`
+      );
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -913,6 +1236,24 @@ export function SongManagerClient() {
                 สร้างใหม่
               </button>
             </div>
+
+            <label
+              className={`cursor-pointer w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-violet-500/15 border border-violet-400/45 px-3 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/25 transition-colors ${
+                saving ? "opacity-50 pointer-events-none" : ""
+              }`}
+              title="เลือกไฟล์ MP3 + MusicXML หลายเพลงพร้อมกัน (เช่น Ctrl+A ในโฟลเดอร์ RAW_SONG) เพื่อสร้าง/อัปเดตเพลงทั้งหมดและดึงเนื้อเพลงอัตโนมัติ"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              นำเข้าหลายเพลง (MP3 + MusicXML)
+              <input
+                type="file"
+                multiple
+                accept=".mp3,.wav,.mp4,.musicxml,.xml,.mid,.midi"
+                onChange={(e) => void handleBatchImportFiles(e)}
+                disabled={saving}
+                className="hidden"
+              />
+            </label>
 
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-500" />
@@ -1327,27 +1668,173 @@ export function SongManagerClient() {
                   </div>
 
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-amber-500/35 bg-[#0e1013] p-5 hover:border-amber-500/70 transition-colors">
-                      <Upload className="h-6 w-6 text-amber-400 shrink-0" />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-sm font-semibold text-stone-100">
-                          Backing Track (MP3 / WAV / MP4)
+                    <div
+                      className={`rounded-xl border p-4 transition-colors ${
+                        backingBlob
+                          ? "border-emerald-500/45 bg-emerald-500/[0.07]"
+                          : "border-dashed border-amber-500/35 bg-[#0e1013]"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <div
+                            className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                              backingBlob
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : "bg-amber-500/15 text-amber-400"
+                            }`}
+                          >
+                            <FileAudio className="h-5 w-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-semibold text-stone-100">
+                                Backing Track (MP3 / WAV / MP4)
+                              </span>
+                              {backingBlob && (
+                                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                                  มีไฟล์แล้ว
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate text-xs font-mono text-stone-200 mt-1">
+                              {decodingAudio
+                                ? "กำลังถอดรหัส Waveform..."
+                                : backingBlob
+                                ? backingName || "backing-track.mp3"
+                                : "ยังไม่มีไฟล์เสียง"}
+                            </div>
+                            {backingBlob && !decodingAudio && (
+                              <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-400 tabular-nums">
+                                <span>
+                                  {(backingBlob.size / (1024 * 1024)).toFixed(2)} MB
+                                </span>
+                                {waveform && waveform.durationSec > 0 && (
+                                  <span>
+                                    · ความยาว {Math.floor(waveform.durationSec / 60)}:
+                                    {String(Math.floor(waveform.durationSec % 60)).padStart(2, "0")}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                        <div className="truncate text-xs font-mono text-zinc-400 mt-0.5">
-                          {decodingAudio
-                            ? "กำลังถอดรหัส Waveform..."
-                            : backingName || "คลิกเพื่อเลือกไฟล์เพลงจากเครื่อง"}
-                        </div>
-                      </div>
-                      <input
-                        type="file"
-                        accept="audio/*,video/mp4"
-                        onChange={handleBackingFileUpload}
-                        className="hidden"
-                      />
-                    </label>
 
-                    <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-white/15 bg-[#0e1013] p-5 hover:border-emerald-500/50 transition-colors">
+                        <label className="cursor-pointer shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition-colors">
+                          <Upload className="h-3.5 w-3.5" />
+                          {backingBlob ? "อัปโหลดใหม่ทับ" : "เลือกไฟล์ MP3"}
+                          <input
+                            type="file"
+                            accept="audio/*,video/mp4"
+                            onChange={handleBackingFileUpload}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div
+                      className={`rounded-xl border p-4 transition-colors ${
+                        musicXmlName
+                          ? "border-violet-500/45 bg-violet-500/[0.08]"
+                          : "border-dashed border-violet-500/35 bg-[#0e1013]"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <div
+                            className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                              musicXmlName
+                                ? "bg-violet-500/20 text-violet-300"
+                                : "bg-violet-500/15 text-violet-400"
+                            }`}
+                          >
+                            <Music2 className="h-5 w-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-semibold text-stone-100">
+                                MusicXML (Songsterr / Guitar Pro)
+                              </span>
+                              {musicXmlName && (
+                                <span className="rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200">
+                                  พร้อมเล่นเต็มวง
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate text-xs font-mono text-stone-200 mt-1">
+                              {importingXml
+                                ? "กำลังอ่านสกอร์และซิงก์คอร์ด+เนื้อเพลง..."
+                                : musicXmlName || "อัปโหลด .musicxml เพื่อดึง BPM จริง + คอร์ด + โซโล่ + กลอง/เบส"}
+                            </div>
+                            {musicXmlSummary && (
+                              <div className="mt-1 text-[11px] text-violet-300">
+                                {musicXmlSummary}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <label className="cursor-pointer shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-violet-400/50 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/25 transition-colors">
+                          {importingXml ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="h-3.5 w-3.5" />
+                          )}
+                          {musicXmlName ? "อัปโหลดใหม่ทับ" : "เลือก .musicxml"}
+                          <input
+                            type="file"
+                            accept=".musicxml,.xml,application/xml,text/xml"
+                            onChange={handleMusicXmlUpload}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div
+                      className={`rounded-xl border p-4 transition-colors ${
+                        midiName
+                          ? "border-sky-500/45 bg-sky-500/[0.07]"
+                          : "border-dashed border-white/15 bg-[#0e1013]"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+                            <FileAudio className="h-5 w-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-semibold text-stone-100">
+                                MIDI Track (.mid)
+                              </span>
+                              {midiName && (
+                                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                                  เก็บไว้แล้ว
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate text-xs font-mono text-zinc-400 mt-1">
+                              {midiName || "แนบไฟล์ .mid จาก Songsterr ไว้คู่กับเพลง"}
+                            </div>
+                          </div>
+                        </div>
+
+                        <label className="cursor-pointer shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-sky-500/45 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 transition-colors">
+                          <Upload className="h-3.5 w-3.5" />
+                          {midiName ? "อัปโหลดใหม่ทับ" : "เลือก .mid"}
+                          <input
+                            type="file"
+                            accept=".mid,.midi,audio/midi"
+                            onChange={handleMidiUpload}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-white/15 bg-[#0e1013] p-4 hover:border-emerald-500/50 transition-colors">
                       <FileAudio className="h-6 w-6 text-emerald-400 shrink-0" />
                       <div className="min-w-0 flex-1">
                         <div className="text-sm font-semibold text-stone-100">
@@ -1402,6 +1889,20 @@ export function SongManagerClient() {
                     chordEvents={parsed.chordEvents}
                     waveform={waveform}
                     backingBlob={backingBlob}
+                    strumPattern={strumPattern}
+                    sectionStrums={sectionStrums}
+                    onStrumPatternChange={setStrumPattern}
+                    onSectionStrumChange={(secLabel, pat) => {
+                      setSectionStrums((prev) => {
+                        const next = { ...prev };
+                        if (!pat) {
+                          delete next[secLabel];
+                        } else {
+                          next[secLabel] = pat;
+                        }
+                        return next;
+                      });
+                    }}
                     onEventsChange={setChordEvents}
                     onSaveToDb={(events) => handleSaveSong(events)}
                     onBackingBlobReplaced={async (newBlob, newWaveform) => {

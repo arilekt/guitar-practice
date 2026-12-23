@@ -192,12 +192,11 @@ export async function saveBackingTrack(
 ): Promise<void> {
   const existing = await localDb.mediaAssets.get(songId);
   await localDb.mediaAssets.put({
+    ...existing,
     songId,
     backingTrackBlob: blob,
     backingTrackName: name,
     backingTrackMime: mime,
-    vocalStemBlob: existing?.vocalStemBlob,
-    vocalStemName: existing?.vocalStemName,
     updatedAt: Date.now(),
   });
 }
@@ -209,12 +208,40 @@ export async function saveVocalStem(
 ): Promise<void> {
   const existing = await localDb.mediaAssets.get(songId);
   await localDb.mediaAssets.put({
+    ...existing,
     songId,
-    backingTrackBlob: existing?.backingTrackBlob,
-    backingTrackName: existing?.backingTrackName,
-    backingTrackMime: existing?.backingTrackMime,
     vocalStemBlob: blob,
     vocalStemName: name,
+    updatedAt: Date.now(),
+  });
+}
+
+export async function saveMusicXmlTrack(
+  songId: string,
+  blob: Blob,
+  name: string
+): Promise<void> {
+  const existing = await localDb.mediaAssets.get(songId);
+  await localDb.mediaAssets.put({
+    ...existing,
+    songId,
+    musicXmlBlob: blob,
+    musicXmlName: name,
+    updatedAt: Date.now(),
+  });
+}
+
+export async function saveMidiTrack(
+  songId: string,
+  blob: Blob,
+  name: string
+): Promise<void> {
+  const existing = await localDb.mediaAssets.get(songId);
+  await localDb.mediaAssets.put({
+    ...existing,
+    songId,
+    midiBlob: blob,
+    midiName: name,
     updatedAt: Date.now(),
   });
 }

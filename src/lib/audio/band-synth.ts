@@ -1,0 +1,245 @@
+"use client";
+
+import { Soundfont } from "smplr";
+import { unlockAudioContext } from "@/lib/audio/strum-synth";
+import type { BandScoreNote } from "@/lib/musicxml-parser";
+
+/**
+ * Full-band Web Audio lookahead player for MusicXML scores:
+ * Plays Rhythm Guitar, Lead Guitar, Electric Bass (via FluidR3_GM SoundFont)
+ * and synthesized low-latency Drums scheduled onto exact AudioContext.currentTime (0ms jitter).
+ */
+export class BandScorePlayer {
+  private notes: BandScoreNote[] = [];
+  private isPlaying = false;
+  private playbackRate = 1.0;
+  private masterVolume = 0.85;
+
+  private ctx: AudioContext | null = null;
+  private rhythmInst: Soundfont | null = null;
+  private leadInst: Soundfont | null = null;
+  private bassInst: Soundfont | null = null;
+  private loadingPromise: Promise<void> | null = null;
+
+  private startAudioTime = 0;
+  private startSongMs = 0;
+  private nextNoteIdx = 0;
+  private timerId: number | null = null;
+
+  setNotes(notes: BandScoreNote[]) {
+    this.notes = notes;
+    this.nextNoteIdx = 0;
+  }
+
+  setVolume(vol: number) {
+    this.masterVolume = Math.max(0, Math.min(1.3, vol));
+  }
+
+  setPlaybackRate(rate: number) {
+    if (this.isPlaying && this.ctx) {
+      const nowSongMs = this.getCurrentSongMs();
+      this.startSongMs = nowSongMs;
+      this.startAudioTime = this.ctx.currentTime;
+    }
+    this.playbackRate = Math.max(0.25, Math.min(2, rate));
+  }
+
+  private async ensureInstruments(): Promise<void> {
+    const ctx = await unlockAudioContext();
+    this.ctx = ctx;
+    if (this.rhythmInst && this.leadInst && this.bassInst) return;
+    if (this.loadingPromise) {
+      await this.loadingPromise;
+      return;
+    }
+
+    this.loadingPromise = (async () => {
+      const [rhythm, lead, bass] = await Promise.all([
+        new Soundfont(ctx, { instrument: "acoustic_guitar_steel", kit: "FluidR3_GM" }).load,
+        new Soundfont(ctx, { instrument: "overdriven_guitar", kit: "FluidR3_GM" }).load,
+        new Soundfont(ctx, { instrument: "electric_bass_finger", kit: "FluidR3_GM" }).load,
+      ]);
+      this.rhythmInst = rhythm;
+      this.leadInst = lead;
+      this.bassInst = bass;
+    })();
+
+    try {
+      await this.loadingPromise;
+    } finally {
+      this.loadingPromise = null;
+    }
+  }
+
+  private getCurrentSongMs(): number {
+    if (!this.ctx || !this.isPlaying) return this.startSongMs;
+    return this.startSongMs + (this.ctx.currentTime - this.startAudioTime) * 1000 * this.playbackRate;
+  }
+
+  private findIndexForMs(ms: number): number {
+    let lo = 0;
+    let hi = this.notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.notes[mid].timeMs < ms) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  private scheduleDrumHit(ctx: AudioContext, when: number, midi: number, gainLevel: number) {
+    const vol = Math.max(0.01, Math.min(0.8, gainLevel * this.masterVolume));
+    // Kick (35, 36, 37)
+    if (midi <= 37) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(145, when);
+      osc.frequency.exponentialRampToValueAtTime(42, when + 0.11);
+      gain.gain.setValueAtTime(vol * 0.9, when);
+      gain.gain.exponentialRampToValueAtTime(0.001, when + 0.16);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(when);
+      osc.stop(when + 0.17);
+      return;
+    }
+
+    // Snare (38, 39, 40)
+    if (midi >= 38 && midi <= 40) {
+      const len = Math.floor(ctx.sampleRate * 0.12);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.035));
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.value = 1800;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(vol * 0.65, when);
+      gain.gain.exponentialRampToValueAtTime(0.001, when + 0.12);
+      src.connect(bp);
+      bp.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(when);
+      return;
+    }
+
+    // Hi-hat / Cymbal (42+)
+    const isCrash = midi >= 49;
+    const dur = isCrash ? 0.28 : 0.055;
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * (isCrash ? 0.09 : 0.018)));
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = isCrash ? 5500 : 7500;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(vol * (isCrash ? 0.35 : 0.25), when);
+    gain.gain.exponentialRampToValueAtTime(0.001, when + dur);
+    src.connect(hp);
+    hp.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(when);
+  }
+
+  private tickScheduler = () => {
+    if (!this.isPlaying || !this.ctx) return;
+    const ctx = this.ctx;
+    const lookaheadMs = 160;
+    const currentSongMs = this.getCurrentSongMs();
+    const horizonSongMs = currentSongMs + lookaheadMs * this.playbackRate;
+
+    while (this.nextNoteIdx < this.notes.length) {
+      const n = this.notes[this.nextNoteIdx];
+      if (n.timeMs > horizonSongMs) break;
+      this.nextNoteIdx++;
+
+      const offsetSec = (n.timeMs - currentSongMs) / (1000 * this.playbackRate);
+      if (offsetSec < -0.05) continue;
+      const when = Math.max(ctx.currentTime + 0.005, ctx.currentTime + offsetSec);
+      const durSec = Math.max(0.05, Math.min(2.5, n.durationMs / (1000 * this.playbackRate)));
+
+      if (n.role === "drums") {
+        this.scheduleDrumHit(ctx, when, n.midi, n.velocity);
+        continue;
+      }
+
+      const inst =
+        n.role === "bass"
+          ? this.bassInst
+          : n.role === "lead"
+          ? this.leadInst
+          : this.rhythmInst;
+      if (!inst) continue;
+
+      const gain = Math.round(
+        Math.max(12, Math.min(120, n.velocity * this.masterVolume * (n.isMuted ? 35 : 100)))
+      );
+      try {
+        inst.start({
+          note: n.midi,
+          time: when,
+          duration: n.isMuted ? 0.045 : durSec,
+          velocity: gain,
+        });
+      } catch {
+        // ignore single-note scheduling errors
+      }
+    }
+  };
+
+  async play(startMs: number, playbackRate = 1.0): Promise<void> {
+    if (this.notes.length === 0) return;
+    await this.ensureInstruments();
+    if (!this.ctx) return;
+
+    this.playbackRate = Math.max(0.25, Math.min(2, playbackRate));
+    this.startSongMs = Math.max(0, startMs);
+    this.startAudioTime = this.ctx.currentTime;
+    this.nextNoteIdx = this.findIndexForMs(this.startSongMs);
+    this.isPlaying = true;
+
+    this.tickScheduler();
+    if (this.timerId !== null) window.clearInterval(this.timerId);
+    this.timerId = window.setInterval(this.tickScheduler, 30);
+  }
+
+  syncClock(songMs: number) {
+    if (!this.isPlaying || !this.ctx) return;
+    const drift = Math.abs(songMs - this.getCurrentSongMs());
+    if (drift > 80) {
+      this.startSongMs = Math.max(0, songMs);
+      this.startAudioTime = this.ctx.currentTime;
+      this.nextNoteIdx = this.findIndexForMs(this.startSongMs);
+    }
+  }
+
+  pause() {
+    this.isPlaying = false;
+    if (this.timerId !== null) {
+      window.clearInterval(this.timerId);
+      this.timerId = null;
+    }
+    try {
+      this.rhythmInst?.stop();
+      this.leadInst?.stop();
+      this.bassInst?.stop();
+    } catch {
+      // ignore
+    }
+  }
+
+  dispose() {
+    this.pause();
+    this.notes = [];
+  }
+}
