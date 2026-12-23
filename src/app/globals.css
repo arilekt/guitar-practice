@@ -28,6 +28,12 @@ body {
   color: var(--studio-text);
   font-family: var(--font-sans);
   caret-color: var(--studio-accent);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Prevent iPadOS / iOS standalone PWA status bar from overlapping sticky headers */
+header.sticky {
+  padding-top: env(safe-area-inset-top);
 }
 
 .studio-surface {
