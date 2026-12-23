@@ -678,6 +678,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             const bp = new BandScorePlayer();
             bp.setNotes(midiScore.notes, true);
             bandPlayerRef.current = bp;
+            void bp.preload();
             loadedBandFromMidi = true;
             setHasBandScore(true);
             setBandSourceLabel("MIDI");
@@ -722,6 +723,7 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
               const bp = new BandScorePlayer();
               bp.setNotes(score.bandNotes, false);
               bandPlayerRef.current = bp;
+              void bp.preload();
               setHasBandScore(true);
               setBandSourceLabel("MusicXML");
               const playableParts = score.parts.filter(

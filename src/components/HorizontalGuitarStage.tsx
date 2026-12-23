@@ -375,9 +375,41 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
       ? allTabEvents[allTabEvents.length - 1].timestampMs + barDurationMs
       : barDurationMs * 4;
   const totalBars = Math.max(1, Math.ceil(maxTabMs / barDurationMs));
+  const anchorMs = activeTabEvent?.timestampMs ?? upcomingTabEvents[0]?.timestampMs ?? 0;
   const currentBar = activeTabEvent
     ? Math.min(totalBars, Math.floor(activeTabEvent.timestampMs / barDurationMs) + 1)
     : 1;
+
+  // Virtualized 20-second sliding window around current playhead (~60 DOM nodes instead of 10,000!)
+  const windowBucketMs = Math.floor(anchorMs / 4000) * 4000;
+  const visibleWindowStartMs = Math.max(0, windowBucketMs - 5000);
+  const visibleWindowEndMs = windowBucketMs + 15000;
+
+  const visibleTabEvents = React.useMemo(() => {
+    if (allTabEvents.length <= 120) return allTabEvents;
+    let lo = 0;
+    let hi = allTabEvents.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (allTabEvents[mid].timestampMs < visibleWindowStartMs) lo = mid + 1;
+      else hi = mid;
+    }
+    const startIdx = Math.max(0, lo - 1);
+    const out: TabEvent[] = [];
+    for (let i = startIdx; i < allTabEvents.length; i++) {
+      if (allTabEvents[i].timestampMs > visibleWindowEndMs) break;
+      out.push(allTabEvents[i]);
+    }
+    return out;
+  }, [allTabEvents, visibleWindowStartMs, visibleWindowEndMs]);
+
+  const visibleBarIndices = React.useMemo(() => {
+    const startBar = Math.max(0, Math.floor(visibleWindowStartMs / barDurationMs) - 1);
+    const endBar = Math.min(totalBars - 1, Math.ceil(visibleWindowEndMs / barDurationMs) + 1);
+    const bars: number[] = [];
+    for (let b = startBar; b <= endBar; b++) bars.push(b);
+    return bars;
+  }, [visibleWindowStartMs, visibleWindowEndMs, barDurationMs, totalBars]);
 
   const formatTechnique = (tech?: string) => {
     if (!tech) return "";
@@ -514,8 +546,8 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
               className="absolute inset-y-0 left-0 will-change-transform"
               style={{ transform: "translate3d(0px, 0, 0)" }}
             >
-              {/* Measure / Bar Lines */}
-              {Array.from({ length: totalBars }).map((_, bIdx) => {
+              {/* Measure / Bar Lines (virtualized to visible window) */}
+              {visibleBarIndices.map((bIdx) => {
                 const barX = TAB_PLAYHEAD_X + bIdx * barDurationMs * TAB_PX_PER_MS;
                 return (
                   <div
@@ -533,7 +565,7 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
               })}
 
               {notationView === "sheet"
-                ? allTabEvents.map((ev) => {
+                ? visibleTabEvents.map((ev) => {
                     const x = TAB_PLAYHEAD_X + ev.timestampMs * TAB_PX_PER_MS;
                     const isCurrent = activeTabEvent?.id === ev.id;
                     const positions = ev.notes.map((n) => {
@@ -631,11 +663,11 @@ export const HorizontalGuitarStage = memo(function HorizontalGuitarStage({
                       </React.Fragment>
                     );
                   })
-                : /* TAB Notes + Technique Badges */
-                  allTabEvents.map((ev, evIdx) => {
+                : /* TAB Notes + Technique Badges (virtualized to visible window) */
+                  visibleTabEvents.map((ev, evIdx) => {
                 const x = TAB_PLAYHEAD_X + ev.timestampMs * TAB_PX_PER_MS;
                 const isCurrent = activeTabEvent?.id === ev.id;
-                const prevEv = evIdx > 0 ? allTabEvents[evIdx - 1] : null;
+                const prevEv = evIdx > 0 ? visibleTabEvents[evIdx - 1] : null;
                 return (
                   <React.Fragment key={ev.id}>
                     {ev.notes.map((n, nIdx) => {

@@ -53,6 +53,14 @@ export class BandScorePlayer {
     this.playbackRate = Math.max(0.25, Math.min(2, rate));
   }
 
+  async preload(): Promise<void> {
+    try {
+      await this.ensureInstruments();
+    } catch {
+      // AudioContext may require user gesture first; will load on Play
+    }
+  }
+
   private async ensureInstruments(): Promise<void> {
     const ctx = await unlockAudioContext();
     this.ctx = ctx;
