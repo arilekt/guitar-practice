@@ -303,7 +303,7 @@ export class BandScorePlayer {
   setVolume(vol: number) {
     this.masterVolume = Math.max(0, Math.min(2.0, vol));
     if (this.masterGain && this.ctx) {
-      const scale = this.sf2Ready ? 1.35 : 1.15;
+      const scale = this.sf2Ready ? 3.0 : 1.15;
       this.masterGain.gain.setTargetAtTime(this.masterVolume * scale, this.ctx.currentTime, 0.02);
     }
   }
@@ -346,7 +346,7 @@ export class BandScorePlayer {
   private ensureMasterBus(ctx: AudioContext): GainNode {
     if (!this.masterGain) {
       const gain = ctx.createGain();
-      gain.gain.value = this.masterVolume * (this.rawMidiBinary ? 1.35 : 1.15);
+      gain.gain.value = this.masterVolume * (this.rawMidiBinary ? 3.0 : 1.15);
       gain.connect(ctx.destination);
       this.masterGain = gain;
     }
@@ -403,7 +403,7 @@ export class BandScorePlayer {
         this.sf2Ready = true;
         this.applySf2ChannelMutes();
         if (this.masterGain) {
-          this.masterGain.gain.setTargetAtTime(this.masterVolume * 1.35, ctx.currentTime, 0.02);
+          this.masterGain.gain.setTargetAtTime(this.masterVolume * 3.0, ctx.currentTime, 0.02);
         }
         this.setEngineStatus("sf2", "SF2 AudioWorklet (TimGM6mb)");
         return true;
