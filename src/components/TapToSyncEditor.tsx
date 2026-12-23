@@ -27,7 +27,10 @@ import {
 } from "lucide-react";
 import type { ChordEvent, ParsedLine, StrumPatternId } from "@/types/studio";
 import { BackingAudioEngine, type WaveformData } from "@/lib/audio/backing-engine";
-import { autoAlignChordsFromBlob } from "@/lib/audio/chord-aligner";
+import {
+  autoAlignChordsFromBlob,
+  estimateMidiOffsetFromAudio,
+} from "@/lib/audio/chord-aligner";
 import {
   detectSectionAnchorsWithAI,
   type SectionAnchorDescriptor,
@@ -44,7 +47,12 @@ import {
 import { getChordDefinition } from "@/lib/chord-db";
 import { STRUM_PATTERNS } from "@/lib/strum-patterns";
 import { getLocalMedia } from "@/lib/local-db";
-import { parseMusicXmlScore, type BandScoreNote } from "@/lib/musicxml-parser";
+import {
+  alignLyricsToMusicXmlChords,
+  parseMusicXmlScore,
+  type BandScoreNote,
+  type XmlChordChange,
+} from "@/lib/musicxml-parser";
 import { parseMidiFile } from "@/lib/audio/midi-parser";
 import { BandScorePlayer } from "@/lib/audio/band-synth";
 import {
@@ -155,6 +163,7 @@ export function TapToSyncEditor({
   const [lyricClickMode, setLyricClickMode] = useState<"mark" | "seek">("mark");
   const [showBottomLyricList, setShowBottomLyricList] = useState(false);
   const [midiMiniNotes, setMidiMiniNotes] = useState<BandScoreNote[]>([]);
+  const [xmlRhythmChords, setXmlRhythmChords] = useState<XmlChordChange[]>([]);
   const [audioSource, setAudioSource] = useState<"mp3" | "midi">("mp3");
   const [lyricOffsetMs, setLyricOffsetMs] = useState<number>(() => {
     if (typeof window === "undefined") return 0;
@@ -216,10 +225,15 @@ export function TapToSyncEditor({
           // fallback to MusicXML
         }
       }
-      if (notes.length === 0 && asset.musicXmlBlob) {
+      if (asset.musicXmlBlob) {
         try {
           const parsedXml = parseMusicXmlScore(await asset.musicXmlBlob.text());
-          notes = parsedXml.bandNotes;
+          if (!cancelled && parsedXml.rhythmChords.length > 0) {
+            setXmlRhythmChords(parsedXml.rhythmChords);
+          }
+          if (notes.length === 0) {
+            notes = parsedXml.bandNotes;
+          }
         } catch {
           // ignore
         }
@@ -782,33 +796,77 @@ export function TapToSyncEditor({
 
   const handleAutoSyncFromAudio = async () => {
     if (!backingBlob || autoSyncing || eventsRef.current.length === 0) return;
+    if (isPlaying) handleStop();
     setAutoSyncing(true);
-    setLastShiftMsg("กำลังวิเคราะห์คลื่นเสียง Chroma เพื่อจัดเวลาคอร์ดอัตโนมัติ...");
+    setLastShiftMsg(
+      midiMiniNotes.length > 0
+        ? "ขั้น 1/2: กำลังเทียบหัวเสียง MIDI กับ Wave MP3..."
+        : "กำลังวิเคราะห์คลื่นเสียง Chroma เพื่อจัดเวลาคอร์ดอัตโนมัติ..."
+    );
     await new Promise((r) => setTimeout(r, 20));
     try {
       pushHistory(eventsRef.current);
-      const result = await autoAlignChordsFromBlob(backingBlob, eventsRef.current, bpm, lines);
-      applyEventsUpdate(result.events);
-      onSectionStrumsDetected?.(result.detectedSectionStrums, result.detectedStrumPatternId);
-      let midiSyncNote = "";
-      if (midiMiniNotes.length > 0 && result.events.length > 0) {
-        const firstMidiMs = midiMiniNotes[0]?.timeMs ?? 0;
-        const nextMidiOffset = Math.max(0, Math.round(result.events[0].timestampMs - firstMidiMs));
-        setMidiOffsetMs(nextMidiOffset);
+
+      // 2-Stage Wave ↔ MIDI Auto-Sync when MIDI/MusicXML score is present
+      if (midiMiniNotes.length > 0) {
+        const { offsetMs, confidencePct } = await estimateMidiOffsetFromAudio(
+          backingBlob,
+          midiMiniNotes
+        );
+        setMidiOffsetMs(offsetMs);
         if (typeof window !== "undefined") {
           window.localStorage.setItem(
             `guitar-studio-score-offset-${songId}`,
-            String(nextMidiOffset)
+            String(offsetMs)
           );
         }
-        midiPlayerRef.current?.syncClock(currentMs - nextMidiOffset);
-        midiSyncNote = ` · ซิงก์ MIDI/TAB +${(nextMidiOffset / 1000).toFixed(2)}s`;
+        midiPlayerRef.current?.syncClock(currentMs - offsetMs);
+
+        // Stage 2: If MusicXML rhythm chords exist, lock Track 2 (Chords) + Track 3 (Lyrics) straight to Wave+MIDI!
+        if (xmlRhythmChords.length > 0) {
+          setLastShiftMsg("ขั้น 2/2: กำลัง snap คอร์ด + เนื้อเพลงเข้ากับแกน Wave + MIDI...");
+          const shiftedXmlChords = xmlRhythmChords.map((c) => ({
+            ...c,
+            timestampMs: Math.max(0, c.timestampMs + offsetMs),
+          }));
+          const { aligned, matchedCount } = alignLyricsToMusicXmlChords(
+            eventsRef.current,
+            shiftedXmlChords,
+            durationMs || 240000
+          );
+          applyEventsUpdate(aligned);
+          handleLyricOffsetChange(0);
+          setLastShiftMsg(
+            `Auto-Sync (Wave ↔ MIDI) เสร็จแล้ว: ล็อก MIDI/TAB ${offsetMs >= 0 ? "+" : ""}${(
+              offsetMs / 1000
+            ).toFixed(2)}s (~${confidencePct}%) · ซิงก์คอร์ด+เนื้อ ${matchedCount}/${
+              aligned.length
+            } จุด`
+          );
+          return;
+        }
+
+        // MIDI only (no MusicXML): run Chroma for chords/strums while keeping exact cross-correlated MIDI offset
+        const result = await autoAlignChordsFromBlob(backingBlob, eventsRef.current, bpm, lines);
+        applyEventsUpdate(result.events);
+        onSectionStrumsDetected?.(result.detectedSectionStrums, result.detectedStrumPatternId);
+        setLastShiftMsg(
+          `Auto-Sync (Wave ↔ MIDI): ล็อก MIDI ${offsetMs >= 0 ? "+" : ""}${(
+            offsetMs / 1000
+          ).toFixed(2)}s (~${confidencePct}%) · ซิงก์คอร์ด+เนื้อแล้ว (~${result.confidencePct}%)`
+        );
+        return;
       }
+
+      // Fallback (MP3 only, no MIDI/MusicXML): Chroma Forced Alignment
+      const result = await autoAlignChordsFromBlob(backingBlob, eventsRef.current, bpm, lines);
+      applyEventsUpdate(result.events);
+      onSectionStrumsDetected?.(result.detectedSectionStrums, result.detectedStrumPatternId);
       const secCount = Object.keys(result.detectedSectionStrums).length;
       setLastShiftMsg(
         `Auto-Sync เสร็จแล้ว (ความเข้ากัน ~${result.confidencePct}%${
           secCount > 0 ? ` · จับจังหวะดีดแยก ${secCount} ท่อน` : ""
-        }${midiSyncNote}) — กดบันทึกเพื่อเก็บ หรือปรับจูนเพิ่มได้`
+        }) — กดบันทึกเพื่อเก็บ หรือปรับจูนเพิ่มได้`
       );
     } catch (err) {
       setLastShiftMsg(

@@ -897,3 +897,129 @@ export async function autoAlignChordsFromBlob(
   const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
   return alignChordsToAudioBuffer(audioBuffer, chordEvents, bpm, lines);
 }
+
+/**
+ * 2-Stage Wave ↔ MIDI Onset Cross-Correlation:
+ * Aligns MIDI/MusicXML note onsets (Drums + Rhythm Guitar + Bass) against the MP3 audio onset
+ * envelope at 20ms resolution across [-5s .. +15s] to find the exact start offset (ms).
+ */
+export async function estimateMidiOffsetFromAudio(
+  blob: Blob,
+  midiNotes: Array<{ timeMs: number; durationMs: number; role: string }>
+): Promise<{ offsetMs: number; confidencePct: number }> {
+  if (!blob || midiNotes.length === 0) {
+    return { offsetMs: 0, confidencePct: 0 };
+  }
+
+  const ctx = await unlockAudioContext();
+  const arrayBuffer = await blob.arrayBuffer();
+  const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+
+  const sr = audioBuffer.sampleRate;
+  const ch0 = audioBuffer.getChannelData(0);
+  const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : null;
+
+  // Analyze up to the first 90 seconds at 50 Hz (20ms/frame) — plenty of beats & runs in <15ms
+  const hopSec = 0.02;
+  const hopSamples = Math.max(1, Math.round(sr * hopSec));
+  const maxSamples = Math.min(ch0.length, Math.round(sr * 95));
+  const numAudioFrames = Math.floor(maxSamples / hopSamples);
+  if (numAudioFrames < 100) {
+    return { offsetMs: 0, confidencePct: 0 };
+  }
+
+  // 1) Compute MP3 onset strength envelope (positive RMS flux)
+  const rms = new Float32Array(numAudioFrames);
+  for (let f = 0; f < numAudioFrames; f++) {
+    const start = f * hopSamples;
+    const end = Math.min(maxSamples, start + hopSamples);
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      const s = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      sumSq += s * s;
+    }
+    rms[f] = Math.sqrt(sumSq / Math.max(1, end - start));
+  }
+
+  const envAudio = new Float32Array(numAudioFrames);
+  let audioMean = 0;
+  for (let f = 1; f < numAudioFrames; f++) {
+    const flux = Math.max(0, rms[f] - rms[f - 1]);
+    envAudio[f] = flux;
+    audioMean += flux;
+  }
+  audioMean /= numAudioFrames;
+  let audioNormSq = 0;
+  for (let f = 0; f < numAudioFrames; f++) {
+    envAudio[f] = Math.max(0, envAudio[f] - audioMean * 0.5);
+    audioNormSq += envAudio[f] * envAudio[f];
+  }
+  const audioNorm = Math.sqrt(audioNormSq) || 1;
+
+  // 2) Build MIDI onset impulse train at 20ms/frame over first 80s
+  const midiWindowFrames = Math.min(numAudioFrames, Math.round(80 / hopSec));
+  const rawMidi = new Float32Array(midiWindowFrames);
+  for (let i = 0; i < midiNotes.length; i++) {
+    const n = midiNotes[i];
+    if (n.role === "vocals" || n.role === "other") continue;
+    const f = Math.round(n.timeMs / 1000 / hopSec);
+    if (f < 0 || f >= midiWindowFrames) continue;
+    const weight =
+      n.role === "drums"
+        ? 2.2
+        : n.role === "rhythm"
+        ? 1.6
+        : n.role === "bass"
+        ? 1.0
+        : 0.8;
+    rawMidi[f] += weight;
+  }
+
+  // Smooth MIDI impulses slightly ([0.45, 1.0, 0.45]) to tolerate ±20ms micro-timing
+  const envMidi = new Float32Array(midiWindowFrames);
+  let midiNormSq = 0;
+  for (let f = 0; f < midiWindowFrames; f++) {
+    const val =
+      rawMidi[f] +
+      (f > 0 ? rawMidi[f - 1] * 0.45 : 0) +
+      (f + 1 < midiWindowFrames ? rawMidi[f + 1] * 0.45 : 0);
+    envMidi[f] = val;
+    midiNormSq += val * val;
+  }
+  const midiNorm = Math.sqrt(midiNormSq) || 1;
+
+  // 3) Cross-correlate across lag [-5.0s .. +15.0s] (positive lag = MIDI shifted later to match MP3 intro)
+  const minLag = -Math.round(5 / hopSec);
+  const maxLag = Math.round(15 / hopSec);
+  let bestLag = 0;
+  let bestScore = -Infinity;
+  let secondBestScore = -Infinity;
+
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let dot = 0;
+    const fStart = Math.max(0, -lag);
+    const fEnd = Math.min(midiWindowFrames, numAudioFrames - lag);
+    if (fEnd - fStart < 50) continue;
+
+    for (let f = fStart; f < fEnd; f++) {
+      dot += envMidi[f] * envAudio[f + lag];
+    }
+    const corr = dot / (midiNorm * audioNorm);
+    if (corr > bestScore) {
+      if (Math.abs(lag - bestLag) > 5) secondBestScore = bestScore;
+      bestScore = corr;
+      bestLag = lag;
+    } else if (corr > secondBestScore && Math.abs(lag - bestLag) > 5) {
+      secondBestScore = corr;
+    }
+  }
+
+  const offsetMs = Math.round(bestLag * hopSec * 1000);
+  // Confidence based on peak sharpness over runner-up + absolute correlation
+  const peakRatio = secondBestScore > 0 ? bestScore / secondBestScore : 1.5;
+  const confidencePct = Math.round(
+    Math.max(25, Math.min(99, bestScore * 220 + (peakRatio - 1) * 45))
+  );
+
+  return { offsetMs, confidencePct };
+}
