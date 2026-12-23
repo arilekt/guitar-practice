@@ -165,6 +165,10 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
   const [selectedTabPartId, setSelectedTabPartId] = useState<string>("");
   const [hasBandScore, setHasBandScore] = useState(false);
   const [bandSourceLabel, setBandSourceLabel] = useState<"MIDI" | "MusicXML" | "">("");
+  const [bandEngineStatus, setBandEngineStatus] = useState<{
+    mode: "idle" | "sf2" | "smplr";
+    detail: string;
+  }>({ mode: "idle", detail: "" });
   const [bandTracks, setBandTracks] = useState<
     Array<{ trackId: string; name: string; role: string; noteCount: number }>
   >([]);
@@ -706,6 +710,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
           const midiScore = parseMidiFile(midiBuf);
           if (!cancelled && midiScore.notes.length > 0) {
             const bp = new BandScorePlayer();
+            bp.setStatusListener((st) => {
+              if (!cancelled) setBandEngineStatus(st);
+            });
             bp.setNotes(midiScore.notes, true);
             const trackChMap: Record<string, number[]> = {};
             for (const t of midiScore.tracks) trackChMap[t.trackId] = t.channels;
@@ -754,6 +761,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
             }
             if (!loadedBandFromMidi && score.bandNotes.length > 0) {
               const bp = new BandScorePlayer();
+              bp.setStatusListener((st) => {
+                if (!cancelled) setBandEngineStatus(st);
+              });
               bp.setNotes(score.bandNotes, false);
               bandPlayerRef.current = bp;
               void bp.preload();
@@ -2002,6 +2012,19 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-medium text-stone-200">
                           Mixer แยกแทร็ก ({bandSourceLabel})
+                          {bandEngineStatus.detail && (
+                            <span
+                              className={`ml-2 inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                bandEngineStatus.mode === "sf2"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : bandEngineStatus.mode === "smplr"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-white/10 text-zinc-300"
+                              }`}
+                            >
+                              {bandEngineStatus.detail}
+                            </span>
+                          )}
                           <span className="ml-1.5 text-[11px] font-normal text-zinc-400">
                             {audioMixMode === "mix" && !soloTrackId
                               ? "· โหมด Mix เปิดเฉพาะกีตาร์คลอ MP3 อัตโนมัติ"

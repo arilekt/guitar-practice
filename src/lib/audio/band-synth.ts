@@ -201,6 +201,29 @@ export class BandScorePlayer {
   private sf2InitPromise: Promise<boolean> | null = null;
   private sf2Ready = false;
   private sf2StartDelayTimer: number | null = null;
+  private lastSf2SeekAt = 0;
+  private engineStatus: { mode: "idle" | "sf2" | "smplr"; detail: string } = {
+    mode: "idle",
+    detail: "รอเล่น",
+  };
+  private onStatusChange?: (status: { mode: "idle" | "sf2" | "smplr"; detail: string }) => void;
+
+  setStatusListener(
+    cb?: (status: { mode: "idle" | "sf2" | "smplr"; detail: string }) => void
+  ) {
+    this.onStatusChange = cb;
+    cb?.(this.engineStatus);
+  }
+
+  getEngineStatus() {
+    return this.engineStatus;
+  }
+
+  private setEngineStatus(mode: "idle" | "sf2" | "smplr", detail: string) {
+    this.engineStatus = { mode, detail };
+    this.onStatusChange?.(this.engineStatus);
+    console.info(`[BandScorePlayer] engine=${mode} (${detail})`);
+  }
 
   // Shared Web Audio master bus
   private ctx: AudioContext | null = null;
@@ -302,13 +325,14 @@ export class BandScorePlayer {
 
   async preload(): Promise<void> {
     if (this.rawMidiBinary) {
-      // Pre-fetch the 5.5MB TimGM6mb.sf2 soundfont into RAM/Cache API (no user gesture needed!)
-      void loadTimGmSoundFont().catch(() => undefined);
-      try {
-        await this.ensureSf2Ready();
-      } catch {
-        // AudioContext may need user gesture first; will finish immediately on Play
-      }
+      // Pre-fetch TimGM6mb.sf2 (5.5MB) into RAM/Cache API without touching suspended AudioContext!
+      void loadTimGmSoundFont()
+        .then(() => {
+          if (this.engineStatus.mode === "idle") {
+            this.setEngineStatus("idle", "SF2 พร้อมเล่น (5.5MB)");
+          }
+        })
+        .catch(() => undefined);
       return;
     }
     if (this.notes.length === 0) return;
@@ -357,7 +381,22 @@ export class BandScorePlayer {
         const seq = new Sequencer(synth);
         seq.loopCount = 0;
         seq.playbackRate = this.playbackRate;
-        seq.loadNewSongList([{ binary: this.rawMidiBinary!.slice(0) }]);
+
+        // Wait for sequencer to finish parsing the MIDI binary inside the worklet before seeking/playing
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          const timer = window.setTimeout(done, 1200);
+          seq.eventHandler.addEvent("songChange", "init-load", () => {
+            window.clearTimeout(timer);
+            done();
+          });
+          seq.loadNewSongList([{ binary: this.rawMidiBinary!.slice(0) }]);
+        });
 
         this.sf2Synth = synth;
         this.sf2Seq = seq;
@@ -366,10 +405,13 @@ export class BandScorePlayer {
         if (this.masterGain) {
           this.masterGain.gain.setTargetAtTime(this.masterVolume * 1.35, ctx.currentTime, 0.02);
         }
+        this.setEngineStatus("sf2", "SF2 AudioWorklet (TimGM6mb)");
         return true;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "unknown");
         console.warn("SpessaSynth SF2 AudioWorklet init failed, falling back to smplr:", err);
         this.sf2Ready = false;
+        this.setEngineStatus("smplr", `Fallback smplr (${msg})`);
         return false;
       } finally {
         this.sf2InitPromise = null;
@@ -690,7 +732,10 @@ export class BandScorePlayer {
       }
     }
 
-    // FALLBACK: smplr (for MusicXML-only songs without .mid)
+    // FALLBACK: smplr (for MusicXML-only songs without .mid or if SF2 init failed)
+    if (this.engineStatus.mode !== "smplr") {
+      this.setEngineStatus("smplr", "MusicXML fallback (smplr)");
+    }
     await this.ensureChannelsLoaded();
     if (myToken !== this.playToken || !this.ctx) return;
 
@@ -719,8 +764,12 @@ export class BandScorePlayer {
         }
         return;
       }
+      const nowMs = performance.now();
       const drift = Math.abs(songMs - this.sf2Seq.currentTime * 1000);
-      if (!forceSeek && drift <= 350) return;
+      // AudioWorklet runs on the exact hardware sample clock — NEVER micro-seek on every frame!
+      // Only re-sync on explicit forceSeek or extreme drift (> 1500ms) with a 2s cooldown.
+      if (!forceSeek && (drift <= 1500 || nowMs - this.lastSf2SeekAt < 2000)) return;
+      this.lastSf2SeekAt = nowMs;
       this.sf2Seq.currentTime = Math.max(0, songMs / 1000);
       if (this.sf2Seq.paused) {
         this.sf2Seq.play();
