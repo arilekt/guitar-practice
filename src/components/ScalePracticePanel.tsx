@@ -490,9 +490,10 @@ export function ScalePracticePanel() {
           </span>
         </div>
 
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_200px] gap-3 items-center">
         <svg
           viewBox="0 0 772 206"
-          className="w-full mx-auto h-auto max-h-[260px] select-none block"
+          className="w-full h-auto max-h-[260px] select-none block"
           role="img"
           aria-label={`Guitar scale diagram for ${rootKey} ${scaleDef.name}`}
         >
@@ -699,6 +700,42 @@ export function ScalePracticePanel() {
             );
           })}
         </svg>
+
+        {/* Finger & Symbol Legend (right side of fretboard) */}
+        <div className="rounded-xl border border-white/[0.07] bg-[#12151c] p-3 space-y-2 text-xs">
+          <div className="font-semibold text-stone-200 border-b border-white/[0.07] pb-1.5">
+            คู่มือเลขนิ้ว (มือซ้าย)
+          </div>
+          <div className="grid grid-cols-2 lg:grid-cols-1 gap-1.5">
+            {[
+              { num: "1", label: "นิ้วชี้", sub: "Index", color: "#f97316" },
+              { num: "2", label: "นิ้วกลาง", sub: "Middle", color: "#0ea5e9" },
+              { num: "3", label: "นิ้วนาง", sub: "Ring", color: "#f43f5e" },
+              { num: "4", label: "นิ้วก้อย", sub: "Pinky", color: "#8b5cf6" },
+              { num: "0", label: "สายเปล่า", sub: "Open", color: "#10b981" },
+            ].map((item) => (
+              <div key={item.num} className="flex items-center gap-2">
+                <span
+                  style={{ backgroundColor: item.color }}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-extrabold text-white"
+                >
+                  {item.num}
+                </span>
+                <span className="font-medium text-stone-200">{item.label}</span>
+                <span className="ml-auto font-mono text-[10px] text-zinc-500">
+                  {item.sub}
+                </span>
+              </div>
+            ))}
+            <div className="flex items-center gap-2 pt-1 border-t border-white/[0.06]">
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 border-amber-400 bg-amber-400/20 font-mono text-[10px] font-bold text-amber-300">
+                R
+              </span>
+              <span className="font-medium text-amber-300">โน้ต Root ({rootKey})</span>
+            </div>
+          </div>
+        </div>
+        </div>
 
         {/* Ordered Note Strip */}
         <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-white/[0.06]">
