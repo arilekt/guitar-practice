@@ -178,9 +178,8 @@ export function TapToSyncEditor({
   const [showBottomLyricList, setShowBottomLyricList] = useState(false);
   const [midiMiniNotes, setMidiMiniNotes] = useState<BandScoreNote[]>([]);
   const [xmlRhythmChords, setXmlRhythmChords] = useState<XmlChordChange[]>([]);
-  const [inlineTextTool, setInlineTextTool] = useState<"none" | "edit-line" | "duplicate-section">("none");
-  const [inlineLineDraft, setInlineLineDraft] = useState("");
-  const [duplicateSourceKey, setDuplicateSourceKey] = useState<string>("current-line");
+  const [editingRowIdx, setEditingRowIdx] = useState<number | null>(null);
+  const [editingRowDraft, setEditingRowDraft] = useState("");
   const [mp3AudioEnabled, setMp3AudioEnabled] = useState(true);
   const [midiAudioEnabled, setMidiAudioEnabled] = useState(false);
   const [lyricOffsetMs, setLyricOffsetMs] = useState<number>(() => {
@@ -1488,174 +1487,7 @@ export function TapToSyncEditor({
       )}
 
       {/* 3-Track Aligned DAW Timeline (1. MP3 Wave, 2. Draggable Chords, 3. Lyrics) */}
-      {(() => {
-    const rawLines = rawChordText ? rawChordText.split(/\r?\n/) : [];
-    const selectedLineIdx = chordEvents[cursorIndex]?.lineIndex ?? 0;
-
-    // Build list of available sections from rawChordText for one-click Duplicate Section
-    const availableRawSections = (() => {
-      const result: Array<{ key: string; label: string; startRawLine: number; endRawLine: number }> = [];
-      let cur: { key: string; label: string; startRawLine: number; endRawLine: number } | null = null;
-      for (let i = 0; i < rawLines.length; i++) {
-        const trimmed = rawLines[i].trim();
-        const secMatch = trimmed.match(/^\[([^\]]+)\]$/);
-        if (secMatch && !/^[A-G][#b]?/.test(secMatch[1])) {
-          if (cur) result.push(cur);
-          cur = {
-            key: `sec-${i}`,
-            label: secMatch[1].trim(),
-            startRawLine: i,
-            endRawLine: i,
-          };
-        } else if (cur && trimmed.length > 0) {
-          cur.endRawLine = i;
-        }
-      }
-      if (cur) result.push(cur);
-      return result;
-    })();
-
-    const openQuickEditForSelected = () => {
-      setInlineLineDraft(rawLines[selectedLineIdx] ?? "");
-      setInlineTextTool((prev) => (prev === "edit-line" ? "none" : "edit-line"));
-    };
-
-    const openDuplicatePanel = () => {
-      if (availableRawSections.length > 0 && duplicateSourceKey === "current-line") {
-        const chorus = availableRawSections.find((s) => /chorus|ฮุค/i.test(s.label));
-        setDuplicateSourceKey(chorus ? chorus.key : availableRawSections[0].key);
-      }
-      setInlineTextTool((prev) => (prev === "duplicate-section" ? "none" : "duplicate-section"));
-    };
-
-    /**
-     * Re-parses modified rawChordText while preserving 100% of existing timestamps for all untouched lines!
-     * `lineIndexMap(newLineIdx)` returns the old lineIndex (or null for newly inserted lines).
-     */
-    const rebuildPreservingTimestamps = (
-      nextRawText: string,
-      lineIndexMap: (newLineIdx: number) => number | null,
-      insertedAnchorMs: number
-    ): ChordEvent[] => {
-      const oldByLine = new Map<number, ChordEvent[]>();
-      for (const ev of chordEvents) {
-        const arr = oldByLine.get(ev.lineIndex) ?? [];
-        arr.push(ev);
-        oldByLine.set(ev.lineIndex, arr);
-      }
-      const reparsed = parseChordSheet(nextRawText, bpm);
-      const beatMs = 60000 / Math.max(40, bpm);
-      const stepMs = Math.round(beatMs * 2);
-
-      // Group newly parsed events by new lineIndex
-      const newByLine = new Map<number, ChordEvent[]>();
-      for (const ev of reparsed.chordEvents) {
-        const arr = newByLine.get(ev.lineIndex) ?? [];
-        arr.push(ev);
-        newByLine.set(ev.lineIndex, arr);
-      }
-
-      let insertCursorMs = Math.max(0, Math.round(insertedAnchorMs));
-      const finalEvents: ChordEvent[] = [];
-
-      for (const [newLineIdx, evs] of newByLine.entries()) {
-        const oldIdx = lineIndexMap(newLineIdx);
-        const oldEvs = oldIdx !== null ? oldByLine.get(oldIdx) : undefined;
-        if (oldEvs && oldEvs.length > 0) {
-          for (let i = 0; i < evs.length; i++) {
-            const matched = oldEvs[i];
-            const ts = matched
-              ? matched.timestampMs
-              : oldEvs[oldEvs.length - 1].timestampMs + (i - oldEvs.length + 1) * stepMs;
-            finalEvents.push({ ...evs[i], timestampMs: ts });
-          }
-        } else {
-          // Newly inserted line(s) — place cleanly starting at insertedAnchorMs
-          for (let i = 0; i < evs.length; i++) {
-            finalEvents.push({ ...evs[i], timestampMs: insertCursorMs });
-            insertCursorMs += stepMs;
-          }
-        }
-      }
-      return finalEvents;
-    };
-
-    const handleApplyInlineLineEdit = () => {
-      if (!onRawChordTextChange || rawLines.length === 0) return;
-      const nextLines = [...rawLines];
-      nextLines[selectedLineIdx] = inlineLineDraft;
-      const nextText = nextLines.join("\n");
-      const nextEvents = rebuildPreservingTimestamps(nextText, (idx) => idx, currentMs);
-      pushHistory(eventsRef.current);
-      onRawChordTextChange(
-        nextText,
-        nextEvents,
-        `อัปเดตบรรทัดที่ ${selectedLineIdx + 1} แล้ว (คงเวลาท่อนอื่นครบ)`
-      );
-      setInlineTextTool("none");
-    };
-
-    const handleDeleteSelectedLine = () => {
-      if (!onRawChordTextChange || rawLines.length <= 1) return;
-      const nextLines = rawLines.filter((_, i) => i !== selectedLineIdx);
-      const nextText = nextLines.join("\n");
-      const nextEvents = rebuildPreservingTimestamps(
-        nextText,
-        (newIdx) => (newIdx < selectedLineIdx ? newIdx : newIdx + 1),
-        currentMs
-      );
-      pushHistory(eventsRef.current);
-      onRawChordTextChange(
-        nextText,
-        nextEvents,
-        `ลบบรรทัดที่ ${selectedLineIdx + 1} แล้ว (คงเวลาท่อนอื่นครบ)`
-      );
-      setInlineTextTool("none");
-    };
-
-    const handleInsertDuplicateBlock = () => {
-      if (!onRawChordTextChange || rawLines.length === 0) return;
-      let blockLines: string[] = [];
-      let label = "ท่อนที่เลือก";
-      if (duplicateSourceKey === "current-line") {
-        blockLines = [rawLines[selectedLineIdx] ?? ""];
-      } else {
-        const sec = availableRawSections.find((s) => s.key === duplicateSourceKey);
-        if (!sec) return;
-        blockLines = rawLines.slice(sec.startRawLine, sec.endRawLine + 1);
-        label = `[${sec.label}]`;
-      }
-      if (blockLines.length === 0) return;
-
-      const insertAt = Math.min(rawLines.length, selectedLineIdx + 1);
-      const nextLines = [
-        ...rawLines.slice(0, insertAt),
-        ...blockLines,
-        ...rawLines.slice(insertAt),
-      ];
-      const insertedCount = blockLines.length;
-      const nextText = nextLines.join("\n");
-      const nextEvents = rebuildPreservingTimestamps(
-        nextText,
-        (newIdx) => {
-          if (newIdx < insertAt) return newIdx;
-          if (newIdx < insertAt + insertedCount) return null;
-          return newIdx - insertedCount;
-        },
-        currentMs
-      );
-      pushHistory(eventsRef.current);
-      onRawChordTextChange(
-        nextText,
-        nextEvents,
-        `แทรกซ้ำ ${label} ตรง ${formatMs(currentMs)} แล้ว (คงเวลาท่อนอื่นครบ)`
-      );
-      setInlineTextTool("none");
-    };
-
-    return (
-      <>
-        <MultiTrackSyncTimeline
+      <MultiTrackSyncTimeline
         peaks={waveform?.peaks ?? null}
         durationMs={durationMs}
         currentMs={currentMs}
@@ -1697,8 +1529,6 @@ export function TapToSyncEditor({
             return next;
           });
         }}
-        onOpenDuplicateSection={onRawChordTextChange ? openDuplicatePanel : undefined}
-        onOpenQuickEditLyric={onRawChordTextChange ? openQuickEditForSelected : undefined}
         onDeleteWaveRange={
           backingBlob && onBackingBlobReplaced
             ? (startMs, endMs) => void handleDeleteWaveRange(startMs, endMs)
@@ -1759,93 +1589,6 @@ export function TapToSyncEditor({
             : undefined
         }
       />
-
-      {/* Inline Quick-Edit / Duplicate Section Panel (stays right in Edit Sync, no trip back to Step 1!) */}
-      {inlineTextTool === "duplicate-section" && onRawChordTextChange && (
-        <div className="rounded-xl border border-violet-400/40 bg-violet-500/[0.08] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-violet-200">+ แทรกซ้ำท่อน (แทน * / **):</span>
-            <select
-              value={duplicateSourceKey}
-              onChange={(e) => setDuplicateSourceKey(e.target.value)}
-              className="cursor-pointer rounded-lg border border-white/15 bg-[#0e1013] px-2.5 py-1.5 text-xs text-stone-100 focus:border-violet-400 focus:outline-none"
-            >
-              <option value="current-line">เฉพาะบรรทัดที่เลือกอยู่</option>
-              {availableRawSections.map((s) => (
-                <option key={s.key} value={s.key}>
-                  ทั้งท่อน [{s.label}] ({s.endRawLine - s.startRawLine + 1} บรรทัด)
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={handleInsertDuplicateBlock}
-              className="cursor-pointer rounded-lg bg-violet-500 px-3 py-1.5 font-semibold text-white hover:bg-violet-400 transition-colors"
-            >
-              แทรกตรงเส้นเหลือง ({formatMs(currentMs)})
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => setInlineTextTool("none")}
-            className="cursor-pointer rounded border border-white/15 px-2 py-1 text-[11px] text-zinc-300 hover:text-white"
-          >
-            ปิด
-          </button>
-        </div>
-      )}
-
-      {inlineTextTool === "edit-line" && onRawChordTextChange && (
-        <div className="rounded-xl border border-sky-400/40 bg-sky-500/[0.08] p-3 space-y-2 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-sky-200">
-              แก้เนื้อ/คอร์ดบรรทัดที่ {selectedLineIdx + 1} (คงเวลาท่อนอื่นไว้ครบ)
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleDeleteSelectedLine}
-                className="cursor-pointer rounded-lg border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
-                title="ลบบรรทัดนี้ทิ้ง (เช่น บรรทัดที่เป็นเครื่องหมาย ซ้ำ * หรือ **)"
-              >
-                ลบบรรทัดนี้
-              </button>
-              <button
-                type="button"
-                onClick={() => setInlineTextTool("none")}
-                className="cursor-pointer rounded border border-white/15 px-2 py-1 text-[11px] text-zinc-300 hover:text-white"
-              >
-                ปิด
-              </button>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={inlineLineDraft}
-              onChange={(e) => setInlineLineDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleApplyInlineLineEdit();
-                }
-              }}
-              placeholder="เช่น [A]ทำไมเธอต้องยิ้ม [E]ทุกทีที่เดินสวนกัน"
-              className="flex-1 min-w-[240px] rounded-lg border border-white/15 bg-[#0e1013] px-3 py-1.5 font-mono text-xs text-stone-100 focus:border-sky-400 focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={handleApplyInlineLineEdit}
-              className="cursor-pointer rounded-lg bg-sky-500 px-3.5 py-1.5 font-semibold text-zinc-950 hover:bg-sky-400 transition-colors"
-            >
-              อัปเดตบรรทัดนี้
-            </button>
-          </div>
-        </div>
-      )}
-      </>
-    );
-  })()}
 
       {/* Tape-Deck Transport Bar + Seek Scrubber + Save (directly attached under Tracks 1–2–3) */}
       <div className="rounded-xl border border-white/[0.08] bg-[#0e1013] p-3 space-y-2.5">
@@ -2218,15 +1961,172 @@ export function TapToSyncEditor({
           </div>
         </div>
 
-        <div className="max-h-[340px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#0b0d11] p-3.5 sm:p-4 space-y-2.5">
-          {lines.map((line) => {
+        <div className="max-h-[380px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#0b0d11] p-3.5 sm:p-4 space-y-2.5">
+          {(() => {
+            const rawLines = rawChordText ? rawChordText.split(/\r?\n/) : [];
+            const selectedLineIdx = chordEvents[cursorIndex]?.lineIndex ?? Math.max(0, rawLines.length - 1);
+
+            const rebuildWithTimestamps = (
+              nextRawText: string,
+              lineIndexMap: (newLineIdx: number) => number | null,
+              sourceLineTimingMap?: Map<number, number[]>,
+              anchorMs = currentMs
+            ): ChordEvent[] => {
+              const oldByLine = new Map<number, ChordEvent[]>();
+              for (const ev of chordEvents) {
+                const arr = oldByLine.get(ev.lineIndex) ?? [];
+                arr.push(ev);
+                oldByLine.set(ev.lineIndex, arr);
+              }
+              const reparsed = parseChordSheet(nextRawText, bpm);
+              const beatMs = 60000 / Math.max(40, bpm);
+              const stepMs = Math.round(beatMs * 2);
+
+              const newByLine = new Map<number, ChordEvent[]>();
+              for (const ev of reparsed.chordEvents) {
+                const arr = newByLine.get(ev.lineIndex) ?? [];
+                arr.push(ev);
+                newByLine.set(ev.lineIndex, arr);
+              }
+
+              let fallbackCursorMs = Math.max(0, Math.round(anchorMs));
+              const finalEvents: ChordEvent[] = [];
+
+              for (const [newLineIdx, evs] of newByLine.entries()) {
+                const oldIdx = lineIndexMap(newLineIdx);
+                const oldEvs = oldIdx !== null ? oldByLine.get(oldIdx) : undefined;
+                if (oldEvs && oldEvs.length > 0) {
+                  for (let i = 0; i < evs.length; i++) {
+                    const matched = oldEvs[i];
+                    const ts = matched
+                      ? matched.timestampMs
+                      : oldEvs[oldEvs.length - 1].timestampMs + (i - oldEvs.length + 1) * stepMs;
+                    finalEvents.push({ ...evs[i], timestampMs: ts });
+                  }
+                } else {
+                  const clonedRelOffsets = sourceLineTimingMap?.get(newLineIdx);
+                  for (let i = 0; i < evs.length; i++) {
+                    const ts =
+                      clonedRelOffsets && clonedRelOffsets[i] !== undefined
+                        ? Math.max(0, Math.round(anchorMs + clonedRelOffsets[i]))
+                        : fallbackCursorMs;
+                    finalEvents.push({ ...evs[i], timestampMs: ts });
+                    fallbackCursorMs = ts + stepMs;
+                  }
+                }
+              }
+              return finalEvents;
+            };
+
+            const handleSaveInlineRow = (lineIdx: number) => {
+              if (!onRawChordTextChange || rawLines.length === 0) return;
+              const nextLines = [...rawLines];
+              nextLines[lineIdx] = editingRowDraft;
+              const nextText = nextLines.join("\n");
+              const nextEvents = rebuildWithTimestamps(nextText, (idx) => idx);
+              pushHistory(eventsRef.current);
+              onRawChordTextChange(
+                nextText,
+                nextEvents,
+                `แก้เนื้อ/คอร์ดบรรทัดที่ ${lineIdx + 1} แล้ว (คงเวลาท่อนอื่นครบ)`
+              );
+              setEditingRowIdx(null);
+            };
+
+            const handleDeleteRow = (lineIdx: number) => {
+              if (!onRawChordTextChange || rawLines.length <= 1) return;
+              const nextLines = rawLines.filter((_, i) => i !== lineIdx);
+              const nextText = nextLines.join("\n");
+              const nextEvents = rebuildWithTimestamps(nextText, (newIdx) =>
+                newIdx < lineIdx ? newIdx : newIdx + 1
+              );
+              pushHistory(eventsRef.current);
+              onRawChordTextChange(
+                nextText,
+                nextEvents,
+                `ลบบรรทัดที่ ${lineIdx + 1} แล้ว (คงเวลาท่อนอื่นครบ)`
+              );
+              if (editingRowIdx === lineIdx) setEditingRowIdx(null);
+            };
+
+            // Duplicate a single line OR an entire section, copying its exact relative chord timing!
+            const handleDuplicateRange = (startRawIdx: number, endRawIdx: number, label: string) => {
+              if (!onRawChordTextChange || rawLines.length === 0) return;
+              const blockLines = rawLines.slice(startRawIdx, endRawIdx + 1);
+              if (blockLines.length === 0) return;
+
+              const insertAt = Math.min(rawLines.length, selectedLineIdx + 1);
+              const nextLines = [
+                ...rawLines.slice(0, insertAt),
+                ...blockLines,
+                ...rawLines.slice(insertAt),
+              ];
+              const insertedCount = blockLines.length;
+
+              // Capture original relative chord timing offsets of the cloned block!
+              const sourceEvents = chordEvents.filter(
+                (ev) => ev.lineIndex >= startRawIdx && ev.lineIndex <= endRawIdx
+              );
+              const sourceBaseMs = sourceEvents[0]?.timestampMs ?? 0;
+              const relMap = new Map<number, number[]>();
+              for (const ev of sourceEvents) {
+                const newLineIdx = insertAt + (ev.lineIndex - startRawIdx);
+                const arr = relMap.get(newLineIdx) ?? [];
+                arr.push(Math.max(0, ev.timestampMs - sourceBaseMs));
+                relMap.set(newLineIdx, arr);
+              }
+
+              const nextText = nextLines.join("\n");
+              const nextEvents = rebuildWithTimestamps(
+                nextText,
+                (newIdx) => {
+                  if (newIdx < insertAt) return newIdx;
+                  if (newIdx < insertAt + insertedCount) return null;
+                  return newIdx - insertedCount;
+                },
+                relMap,
+                currentMs
+              );
+              pushHistory(eventsRef.current);
+              onRawChordTextChange(
+                nextText,
+                nextEvents,
+                `ก๊อปซ้ำ ${label} พร้อมจังหวะเดิมมาวางตรง ${formatMs(currentMs)} แล้ว`
+              );
+            };
+
+            return lines.map((line, posInLines) => {
             if (line.isSectionHeader) {
+              // Find end raw line index of this section
+              let secEndRaw = line.lineIndex;
+              for (let k = posInLines + 1; k < lines.length; k++) {
+                if (lines[k].isSectionHeader) break;
+                secEndRaw = lines[k].lineIndex;
+              }
               return (
                 <div
                   key={line.lineIndex}
-                  className="pt-2 first:pt-0 font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-500"
+                  className="pt-2 first:pt-0 flex items-center justify-between gap-2"
                 >
-                  [{line.sectionLabel}]
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    [{line.sectionLabel}]
+                  </span>
+                  {onRawChordTextChange && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDuplicateRange(
+                          line.lineIndex,
+                          secEndRaw,
+                          `[${line.sectionLabel}]`
+                        )
+                      }
+                      className="cursor-pointer rounded border border-violet-400/40 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-200 hover:bg-violet-500/25 transition-colors"
+                      title={`ก๊อปซ้ำทั้งท่อน [${line.sectionLabel}] พร้อมจังหวะเวลาเดิมมาแทรกตรงเส้นเหลือง ${formatMs(currentMs)}`}
+                    >
+                      + ก๊อปซ้ำทั้งท่อนนี้ตรง {formatMs(currentMs)}
+                    </button>
+                  )}
                 </div>
               );
             }
@@ -2246,6 +2146,8 @@ export function TapToSyncEditor({
               return -1;
             })();
 
+            const isEditingThisRow = editingRowIdx === line.lineIndex;
+
             return (
               <div
                 key={line.lineIndex}
@@ -2261,6 +2163,39 @@ export function TapToSyncEditor({
                     : "hover:bg-white/[0.03]"
                 }`}
               >
+                {isEditingThisRow ? (
+                  <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={editingRowDraft}
+                      onChange={(e) => setEditingRowDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleSaveInlineRow(line.lineIndex);
+                        } else if (e.key === "Escape") {
+                          setEditingRowIdx(null);
+                        }
+                      }}
+                      className="flex-1 min-w-[220px] rounded-md border border-sky-400/60 bg-[#121620] px-2.5 py-1 font-mono text-xs text-stone-100 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSaveInlineRow(line.lineIndex)}
+                      className="cursor-pointer rounded-md bg-sky-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-sky-400"
+                    >
+                      บันทึก
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingRowIdx(null)}
+                      className="cursor-pointer rounded-md border border-white/15 px-2 py-1 text-[11px] text-zinc-300 hover:text-white"
+                    >
+                      ยกเลิก
+                    </button>
+                  </div>
+                ) : (
                 <div className="flex flex-wrap items-end gap-x-1 gap-y-1.5 leading-snug flex-1 min-w-0">
                   {line.segments.map((seg) => {
                     const evIdx = seg.eventId
@@ -2321,26 +2256,63 @@ export function TapToSyncEditor({
                     );
                   })}
                 </div>
-                {firstLineEventIdx >= 0 && (
-                  <button
-                    type="button"
-                    onClick={() => handleSnapEventToNow(firstLineEventIdx, dragAffectMode)}
-                    className="cursor-pointer shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] font-medium text-emerald-300 opacity-80 hover:opacity-100 hover:bg-emerald-500/25 transition-all"
-                    title={`ดึงบรรทัดนี้มาตรงเส้นเวลาปัจจุบัน ${formatMs(currentMs)} (${
-                      dragAffectMode === "ripple"
-                        ? "ดันท่อนหลังตาม"
-                        : dragAffectMode === "all"
-                        ? "ทั้งเพลง"
-                        : "เฉพาะจุดนี้"
-                    })`}
-                  >
-                    <Crosshair className="h-3 w-3" />
-                    ตรงนี้ {formatMs(currentMs)}
-                  </button>
+                )}
+                {!isEditingThisRow && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    {onRawChordTextChange && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingRowDraft(rawLines[line.lineIndex] ?? "");
+                            setEditingRowIdx(line.lineIndex);
+                          }}
+                          className="cursor-pointer rounded-md border border-white/15 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-sky-400/60 hover:text-sky-200 transition-colors"
+                          title="พิมพ์แก้เนื้อ/คอร์ดบรรทัดนี้ตรงๆ โดยคงเวลาบรรทัดอื่นครบ"
+                        >
+                          แก้
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDuplicateRange(
+                              line.lineIndex,
+                              line.lineIndex,
+                              `บรรทัดที่ ${line.lineIndex + 1}`
+                            )
+                          }
+                          className="cursor-pointer rounded-md border border-violet-400/35 bg-violet-500/10 px-2 py-1 text-[10px] font-medium text-violet-200 hover:bg-violet-500/25 transition-colors"
+                          title={`ก๊อปซ้ำบรรทัดนี้พร้อมจังหวะเดิมมาวางตรง ${formatMs(currentMs)}`}
+                        >
+                          ก๊อปซ้ำ
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteRow(line.lineIndex)}
+                          className="cursor-pointer rounded-md border border-rose-500/30 bg-rose-500/10 px-1.5 py-1 text-[10px] font-medium text-rose-300 hover:bg-rose-500/25 transition-colors"
+                          title="ลบบรรทัดนี้ (เช่น บรรทัด ซ้ำ * / **)"
+                        >
+                          ลบ
+                        </button>
+                      </>
+                    )}
+                    {firstLineEventIdx >= 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleSnapEventToNow(firstLineEventIdx, dragAffectMode)}
+                        className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] font-medium text-emerald-300 opacity-85 hover:opacity-100 hover:bg-emerald-500/25 transition-all"
+                        title={`ดึงบรรทัดนี้มาตรงเส้นเวลาปัจจุบัน ${formatMs(currentMs)}`}
+                      >
+                        <Crosshair className="h-3 w-3" />
+                        ตรงนี้ {formatMs(currentMs)}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             );
-          })}
+          });
+          })()}
         </div>
         </div>
         )}

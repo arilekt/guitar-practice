@@ -39,8 +39,6 @@ interface MultiTrackSyncTimelineProps {
   onToggleMidiAudio?: () => void;
   chordAudioEnabled?: boolean;
   onToggleChordAudio?: () => void;
-  onOpenQuickEditLyric?: () => void;
-  onOpenDuplicateSection?: () => void;
   onAiDetectSectionPins?: (
     sections: SectionAnchorDescriptor[]
   ) => Promise<{ anchors: Record<string, number>; summary: string } | null>;
@@ -133,8 +131,6 @@ export function MultiTrackSyncTimeline({
   onToggleMidiAudio,
   chordAudioEnabled = true,
   onToggleChordAudio,
-  onOpenQuickEditLyric,
-  onOpenDuplicateSection,
   onAiDetectSectionPins,
   aiPinning = false,
 }: MultiTrackSyncTimelineProps) {
@@ -1315,9 +1311,9 @@ export function MultiTrackSyncTimeline({
                       type="button"
                       onClick={() => onMidiOffsetChange(currentMs)}
                       className="cursor-pointer ml-1 rounded border border-violet-400/60 bg-violet-500/25 px-2 py-0.5 font-sans text-[10px] font-semibold text-violet-100 hover:bg-violet-500/35"
-                      title="เลื่อนจุดเริ่ม MIDI/TAB ทั้งหมดมาตรงเส้นเหลืองปัจจุบัน (จำค่าใช้ในหน้าห้องซ้อมอัตโนมัติ)"
+                      title="ตั้งให้จุดเริ่มต้น (00:00) ของไฟล์ MIDI มาเริ่มที่เส้นเหลืองปัจจุบัน — ใช้ตอนตั้งหัวเพลงให้ตรง MP3"
                     >
-                      เริ่มตรงเส้นเหลือง ({formatTenths(currentMs)})
+                      ให้หัว MIDI เริ่มตรงนี้ ({formatTenths(currentMs)})
                     </button>
                     {midiOffsetMs !== 0 && (
                       <button
@@ -1565,39 +1561,9 @@ export function MultiTrackSyncTimeline({
                 )}
               </div>
 
-              {/* Shrink / Stretch Selected Lyric Block + Fit End to Playhead */}
+              {/* Fit Selected Lyric Block End Directly to Yellow Playhead (plus drag right edge on any block) */}
               {activeCursorBlock && (
-                <div className="flex items-center gap-0.5 border-l border-white/10 pl-1.5 font-mono">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const span = Math.max(400, activeCursorBlock.endMs - activeCursorBlock.startMs);
-                      resizeLyricBlock(
-                        activeCursorBlock,
-                        activeCursorBlock.startMs + span * 0.9,
-                        `หดท่อน “${activeCursorBlock.text.slice(0, 16)}” -10%`
-                      );
-                    }}
-                    className="cursor-pointer rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25"
-                    title="หดความยาวท่อนเนื้อเพลงที่เลือก -10% (ดันท่อนหลังเข้าตาม)"
-                  >
-                    หด -10%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const span = Math.max(400, activeCursorBlock.endMs - activeCursorBlock.startMs);
-                      resizeLyricBlock(
-                        activeCursorBlock,
-                        activeCursorBlock.startMs + span * 1.1,
-                        `ยืดท่อน “${activeCursorBlock.text.slice(0, 16)}” +10%`
-                      );
-                    }}
-                    className="cursor-pointer rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
-                    title="ยืดความยาวท่อนเนื้อเพลงที่เลือก +10% (ดันท่อนหลังออกตาม)"
-                  >
-                    ยืด +10%
-                  </button>
+                <div className="flex items-center gap-0.5 border-l border-white/10 pl-1.5">
                   <button
                     type="button"
                     disabled={currentMs <= activeCursorBlock.startMs + 400}
@@ -1608,37 +1574,11 @@ export function MultiTrackSyncTimeline({
                         `ปรับท่อน “${activeCursorBlock.text.slice(0, 16)}” จบตรง ${formatTenths(currentMs)}`
                       )
                     }
-                    className="cursor-pointer rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
-                    title="ยืด/หดให้ท่อนที่เลือกจบตรงเส้นเหลืองปัจจุบัน แล้วเลื่อนท่อนถัดไปมาต่อทันที"
+                    className="cursor-pointer rounded border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 font-sans text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                    title="ปรับให้ท่อนที่เลือกจบตรงเส้นเหลืองปัจจุบัน แล้วเลื่อนท่อนถัดไปมาต่อทันที (หรือลากขอบขวาของกล่องเนื้อเพลงได้โดยตรง)"
                   >
                     จบตรงเส้นเหลือง
                   </button>
-                </div>
-              )}
-
-              {/* Quick Duplicate Section & Inline Lyric/Chord Edit (no need to go back to Step 1!) */}
-              {(onOpenDuplicateSection || onOpenQuickEditLyric) && (
-                <div className="flex items-center gap-1 border-l border-white/10 pl-1.5">
-                  {onOpenDuplicateSection && (
-                    <button
-                      type="button"
-                      onClick={onOpenDuplicateSection}
-                      className="cursor-pointer rounded border border-violet-400/50 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/25"
-                      title="แทรกซ้ำท่อน (เช่น Chorus / Pre-Chorus แทนเครื่องหมาย * **) ตรงตำแหน่งเส้นเหลืองโดยไม่ทับเวลาท่อนอื่น"
-                    >
-                      + แทรกซ้ำท่อน
-                    </button>
-                  )}
-                  {onOpenQuickEditLyric && (
-                    <button
-                      type="button"
-                      onClick={onOpenQuickEditLyric}
-                      className="cursor-pointer rounded border border-white/20 bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-stone-100 hover:bg-white/20"
-                      title="แก้ข้อความ/คอร์ด หรือลบบรรทัดที่เลือกในหน้านี้เลย โดยคงเวลาท่อนอื่นไว้ครบ"
-                    >
-                      แก้เนื้อ/คอร์ด
-                    </button>
-                  )}
                 </div>
               )}
             </div>
