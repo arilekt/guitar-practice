@@ -6,6 +6,7 @@ export interface MidiTrackInfo {
   role: ScorePartRole;
   program: number;
   isDrum: boolean;
+  channels: number[];
   noteCount: number;
 }
 
@@ -248,12 +249,15 @@ export function parseMidiFile(buffer: ArrayBuffer): ParsedMidiScore {
 
   for (const rt of rawTracks) {
     const role = classifyMidiRole(rt.name, rt.program, rt.isDrum);
+    const chSet = new Set<number>();
+    for (const rn of rt.notes) chSet.add(rn.channel);
     tracks.push({
       trackId: rt.trackId,
       name: rt.name,
       role,
       program: rt.program,
       isDrum: rt.isDrum,
+      channels: Array.from(chSet),
       noteCount: rt.notes.length,
     });
 

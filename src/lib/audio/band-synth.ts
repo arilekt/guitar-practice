@@ -1,12 +1,77 @@
 "use client";
 
 import { DrumMachine, Soundfont } from "smplr";
+import { Sequencer, WorkletSynthesizer } from "spessasynth_lib";
 import type { BandScoreNote } from "@/lib/musicxml-parser";
 import { unlockAudioContext } from "@/lib/audio/strum-synth";
+import { withBasePath } from "@/lib/asset-path";
+
+const SF2_CDN_URL =
+  "https://cdn.jsdelivr.net/gh/craffel/pretty-midi@main/pretty_midi/TimGM6mb.sf2";
+const SF2_CACHE_NAME = "guitar-studio-sf2-v1";
+
+// Module-level SoundFont2 cache (downloaded once, reused across songs & sessions via Cache API)
+let cachedSf2Buffer: ArrayBuffer | null = null;
+let sf2FetchPromise: Promise<ArrayBuffer> | null = null;
+const registeredWorkletContexts = new WeakSet<AudioContext>();
+
+async function loadTimGmSoundFont(): Promise<ArrayBuffer> {
+  if (cachedSf2Buffer) return cachedSf2Buffer;
+  if (sf2FetchPromise) return sf2FetchPromise;
+
+  sf2FetchPromise = (async () => {
+    // 1. Try browser Cache API first (instant, works offline on iPad & PC)
+    if (typeof caches !== "undefined") {
+      try {
+        const cache = await caches.open(SF2_CACHE_NAME);
+        const hit = await cache.match(SF2_CDN_URL);
+        if (hit && hit.ok) {
+          const buf = await hit.arrayBuffer();
+          if (buf.byteLength > 100_000) {
+            cachedSf2Buffer = buf;
+            return buf;
+          }
+        }
+      } catch {
+        // ignore Cache API errors (e.g. private mode)
+      }
+    }
+
+    // 2. Fetch from jsDelivr CDN (5.5 MB, CORS-enabled)
+    const res = await fetch(SF2_CDN_URL);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch GM SoundFont (${res.status})`);
+    }
+    const buf = await res.arrayBuffer();
+    cachedSf2Buffer = buf;
+
+    if (typeof caches !== "undefined") {
+      try {
+        const cache = await caches.open(SF2_CACHE_NAME);
+        await cache.put(
+          SF2_CDN_URL,
+          new Response(buf.slice(0), {
+            headers: { "Content-Type": "application/octet-stream" },
+          })
+        );
+      } catch {
+        // ignore cache write failure
+      }
+    }
+    return buf;
+  })();
+
+  try {
+    return await sf2FetchPromise;
+  } catch (err) {
+    sf2FetchPromise = null;
+    throw err;
+  }
+}
 
 /**
- * Exact General MIDI (0-based program 0..127) -> FluidR3_GM SoundFont instrument name.
- * Verified against smplr.getSoundfontNames() (which is alphabetical, NOT GM-indexed).
+ * Exact General MIDI (0-based program 0..127) -> FluidR3_GM SoundFont instrument name
+ * (used ONLY as fallback when a song has MusicXML without a .mid file).
  */
 const GM_PROGRAM_TO_SOUNDFONT: Readonly<Record<number, string>> = {
   0: "acoustic_grand_piano",
@@ -92,14 +157,16 @@ function getRolePan(role: BandScoreNote["role"]): number {
   }
 }
 
-function mapDrumMidiToPad(midi: number): string {
+/** Verified against https://smpldsnds.github.io/drum-machines/LM-2/dm.json */
+function mapDrumMidiToLm2Sample(midi: number): string {
   if (midi <= 36) return "kick";
-  if (midi === 38 || midi === 40) return "snare";
-  if (midi === 37 || midi === 39) return "rim";
-  if (midi === 42 || midi === 44) return "hh";
-  if (midi === 46) return "hh_open";
+  if (midi === 38 || midi === 40) return "snare-m";
+  if (midi === 37 || midi === 39) return "stick-m";
+  if (midi === 42 || midi === 44) return "hhclosed";
+  if (midi === 46) return "hhopen";
+  if (midi === 51 || midi === 53 || midi === 59) return "ride";
   if (midi >= 49) return "crash";
-  return "tom";
+  return "tom-m";
 }
 
 interface TrackChannel {
@@ -112,12 +179,11 @@ interface TrackChannel {
 }
 
 /**
- * Clean, zero-pumping, zero-stutter Web Audio GM Band Player:
- * - Pure linear mixing bus (NO DynamicsCompressorNode / NO WaveShaperNode -> zero drum ducking/pumping!)
- * - Dedicated per-track GainNode + StereoPannerNode -> instant glitch-free Solo/Mute ramps (15ms)
- * - `loadLoopData: true` + `notesToLoad` exact-note subset -> fast loading & natural guitar sustain
- * - `extraGain: 2.0` + `volume: 127` -> full, punchy loudness matching MP3
- * - 500ms Web Audio hardware lookahead (0ms jitter on Chrome's C++ audio thread, works at 0.5x..1.0x)
+ * Full-Band General MIDI Audio Engine:
+ * - PRIMARY ENGINE (for .mid files): Real SoundFont2 (.sf2) AudioWorklet synthesizer (`spessasynth_lib`)
+ *   running on a dedicated AudioWorklet thread with TimGM6mb.sf2 (full 128 GM instruments + GM Drums,
+ *   pitch bends, slides, exact velocities, zero JS stutter, zero pumping, instant per-channel Solo/Mute).
+ * - FALLBACK ENGINE (for MusicXML-only songs without .mid): Clean per-track smplr FluidR3_GM + LM-2.
  */
 export class BandScorePlayer {
   private notes: BandScoreNote[] = [];
@@ -127,8 +193,20 @@ export class BandScorePlayer {
   private enabledTrackIds: Set<string> | null = null;
   private isPreBakedMidi = false;
 
+  // Primary: SpessaSynth SF2 AudioWorklet state
+  private rawMidiBinary: ArrayBuffer | null = null;
+  private trackChannels: Record<string, number[]> = {};
+  private sf2Synth: WorkletSynthesizer | null = null;
+  private sf2Seq: Sequencer | null = null;
+  private sf2InitPromise: Promise<boolean> | null = null;
+  private sf2Ready = false;
+  private sf2StartDelayTimer: number | null = null;
+
+  // Shared Web Audio master bus
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+
+  // Fallback: smplr channels (used only when no .mid binary is present)
   private channels = new Map<string, TrackChannel>();
   private loadingPromise: Promise<void> | null = null;
 
@@ -146,8 +224,25 @@ export class BandScorePlayer {
     this.nextNoteIdx = 0;
   }
 
+  /**
+   * Provides the raw Standard MIDI (.mid) binary + trackId->MIDI channel mapping so playback
+   * runs natively on the SpessaSynth SoundFont2 AudioWorklet engine (studio-smooth, zero stutter!).
+   */
+  setMidiBinary(midiBuffer: ArrayBuffer, trackChannels: Record<string, number[]>) {
+    this.rawMidiBinary = midiBuffer.slice(0);
+    this.trackChannels = { ...trackChannels };
+    if (this.sf2Seq && this.sf2Ready) {
+      this.sf2Seq.loadNewSongList([{ binary: this.rawMidiBinary.slice(0) }]);
+      this.applySf2ChannelMutes();
+    }
+  }
+
   setEnabledTrackIds(ids: string[] | null) {
     this.enabledTrackIds = ids ? new Set(ids) : null;
+    if (this.sf2Ready && this.sf2Synth) {
+      this.applySf2ChannelMutes();
+      return;
+    }
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     for (const ch of this.channels.values()) {
@@ -156,25 +251,66 @@ export class BandScorePlayer {
     }
   }
 
+  private applySf2ChannelMutes() {
+    if (!this.sf2Synth) return;
+    const allChannels = this.sf2Synth.midiChannels;
+    if (!this.enabledTrackIds) {
+      for (let c = 0; c < allChannels.length; c++) {
+        allChannels[c]?.setSystemParameter("isMuted", false);
+      }
+      return;
+    }
+
+    const enabledChSet = new Set<number>();
+    const knownChSet = new Set<number>();
+    for (const [tid, chList] of Object.entries(this.trackChannels)) {
+      const isEnabled = this.enabledTrackIds.has(tid);
+      for (const c of chList) {
+        knownChSet.add(c);
+        if (isEnabled) enabledChSet.add(c);
+      }
+    }
+
+    for (let c = 0; c < allChannels.length; c++) {
+      if (knownChSet.size > 0 && !knownChSet.has(c)) continue;
+      allChannels[c]?.setSystemParameter("isMuted", !enabledChSet.has(c));
+    }
+  }
+
   setVolume(vol: number) {
     this.masterVolume = Math.max(0, Math.min(2.0, vol));
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(this.masterVolume * 1.15, this.ctx.currentTime, 0.02);
+      const scale = this.sf2Ready ? 1.35 : 1.15;
+      this.masterGain.gain.setTargetAtTime(this.masterVolume * scale, this.ctx.currentTime, 0.02);
     }
   }
 
   setPlaybackRate(rate: number) {
     const nextRate = Math.max(0.25, Math.min(2, rate));
     if (Math.abs(nextRate - this.playbackRate) < 0.005) return;
+    this.playbackRate = nextRate;
+    if (this.sf2Seq && this.sf2Ready) {
+      this.sf2Seq.playbackRate = nextRate;
+      return;
+    }
     if (this.isPlaying && this.ctx) {
       const nowSongMs = this.getCurrentSongMs();
       this.startSongMs = nowSongMs;
       this.startAudioTime = this.ctx.currentTime;
     }
-    this.playbackRate = nextRate;
   }
 
   async preload(): Promise<void> {
+    if (this.rawMidiBinary) {
+      // Pre-fetch the 5.5MB TimGM6mb.sf2 soundfont into RAM/Cache API (no user gesture needed!)
+      void loadTimGmSoundFont().catch(() => undefined);
+      try {
+        await this.ensureSf2Ready();
+      } catch {
+        // AudioContext may need user gesture first; will finish immediately on Play
+      }
+      return;
+    }
     if (this.notes.length === 0) return;
     try {
       await this.ensureChannelsLoaded();
@@ -185,19 +321,62 @@ export class BandScorePlayer {
 
   private ensureMasterBus(ctx: AudioContext): GainNode {
     if (!this.masterGain) {
-      // Pure linear gain + 35Hz sub-rumble filter: keeps full-band sum cleanly below 0 dBFS
-      // so Windows/Chrome OS limiter NEVER pumps or ducks the guitars when drums hit!
       const gain = ctx.createGain();
-      gain.gain.value = this.masterVolume * 1.15;
-      const dcFilter = ctx.createBiquadFilter();
-      dcFilter.type = "highpass";
-      dcFilter.frequency.value = 35;
-      dcFilter.Q.value = 0.7;
-      gain.connect(dcFilter);
-      dcFilter.connect(ctx.destination);
+      gain.gain.value = this.masterVolume * (this.rawMidiBinary ? 1.35 : 1.15);
+      gain.connect(ctx.destination);
       this.masterGain = gain;
     }
     return this.masterGain;
+  }
+
+  private async ensureSf2Ready(): Promise<boolean> {
+    if (!this.rawMidiBinary) return false;
+    if (this.sf2Ready && this.sf2Synth && this.sf2Seq) return true;
+    if (this.sf2InitPromise) return this.sf2InitPromise;
+
+    this.sf2InitPromise = (async () => {
+      try {
+        const [ctx, sf2Buf] = await Promise.all([
+          unlockAudioContext(),
+          loadTimGmSoundFont(),
+        ]);
+        this.ctx = ctx;
+        const master = this.ensureMasterBus(ctx);
+
+        if (!registeredWorkletContexts.has(ctx)) {
+          const workletUrl = withBasePath("/worklets/spessasynth_processor.min.js");
+          await ctx.audioWorklet.addModule(workletUrl);
+          registeredWorkletContexts.add(ctx);
+        }
+
+        const synth = new WorkletSynthesizer(ctx);
+        synth.connect(master);
+        await synth.isReady;
+        await synth.soundBankManager.addSoundBank(sf2Buf.slice(0), "main");
+
+        const seq = new Sequencer(synth);
+        seq.loopCount = 0;
+        seq.playbackRate = this.playbackRate;
+        seq.loadNewSongList([{ binary: this.rawMidiBinary!.slice(0) }]);
+
+        this.sf2Synth = synth;
+        this.sf2Seq = seq;
+        this.sf2Ready = true;
+        this.applySf2ChannelMutes();
+        if (this.masterGain) {
+          this.masterGain.gain.setTargetAtTime(this.masterVolume * 1.35, ctx.currentTime, 0.02);
+        }
+        return true;
+      } catch (err) {
+        console.warn("SpessaSynth SF2 AudioWorklet init failed, falling back to smplr:", err);
+        this.sf2Ready = false;
+        return false;
+      } finally {
+        this.sf2InitPromise = null;
+      }
+    })();
+
+    return this.sf2InitPromise;
   }
 
   private async ensureChannelsLoaded(): Promise<void> {
@@ -211,7 +390,6 @@ export class BandScorePlayer {
     this.ctx = ctx;
     const master = this.ensureMasterBus(ctx);
 
-    // Group unique instruments & exact MIDI notes per trackId for fast targeted decoding
     const trackSpecs = new Map<
       string,
       { role: BandScoreNote["role"]; instNotes: Map<string, Set<number>> }
@@ -309,6 +487,9 @@ export class BandScorePlayer {
   }
 
   private getCurrentSongMs(): number {
+    if (this.sf2Ready && this.sf2Seq) {
+      return this.sf2Seq.currentTime * 1000;
+    }
     if (!this.ctx || !this.isPlaying) return this.startSongMs;
     return (
       this.startSongMs +
@@ -328,6 +509,24 @@ export class BandScorePlayer {
   }
 
   private stopAllVoices() {
+    if (this.sf2StartDelayTimer !== null) {
+      window.clearTimeout(this.sf2StartDelayTimer);
+      this.sf2StartDelayTimer = null;
+    }
+    if (this.sf2Seq) {
+      try {
+        this.sf2Seq.pause();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.sf2Synth) {
+      try {
+        this.sf2Synth.stopAll(false);
+      } catch {
+        // ignore
+      }
+    }
     for (const ch of this.channels.values()) {
       for (const inst of ch.instruments.values()) {
         try {
@@ -358,9 +557,8 @@ export class BandScorePlayer {
   }
 
   private tickScheduler = () => {
-    if (!this.isPlaying || !this.ctx) return;
+    if (!this.isPlaying || !this.ctx || this.sf2Ready) return;
     const ctx = this.ctx;
-    // 500ms hardware lookahead keeps Web Audio C++ thread fed smoothly with 0ms JS jitter
     const lookaheadMs = 500;
     const currentSongMs = this.getCurrentSongMs();
     const horizonSongMs = currentSongMs + lookaheadMs * this.playbackRate;
@@ -372,7 +570,6 @@ export class BandScorePlayer {
       const tid = n.trackId ?? n.role;
       const ch = this.channels.get(tid);
 
-      // Batch simultaneous Rhythm Guitar chord notes for MusicXML (MIDI already has baked micro-timing)
       if (!this.isPreBakedMidi && n.role === "rhythm" && !n.isMuted) {
         const chordBatch: BandScoreNote[] = [n];
         let j = this.nextNoteIdx + 1;
@@ -400,7 +597,9 @@ export class BandScorePlayer {
         for (let s = 0; s < chordBatch.length; s++) {
           const cn = chordBatch[s];
           const taper = Math.max(0.82, 1 - s * 0.03);
-          const vel = Math.round(Math.max(85, Math.min(125, Math.sqrt(Math.max(0.2, cn.velocity)) * 120 * taper)));
+          const vel = Math.round(
+            Math.max(85, Math.min(125, Math.sqrt(Math.max(0.2, cn.velocity)) * 120 * taper))
+          );
           try {
             inst.start({
               note: cn.midi,
@@ -425,10 +624,12 @@ export class BandScorePlayer {
 
       if (n.role === "drums") {
         if (ch.drumKit) {
-          const vel = Math.round(Math.max(75, Math.min(122, Math.sqrt(Math.max(0.2, n.velocity)) * 116)));
+          const vel = Math.round(
+            Math.max(75, Math.min(122, Math.sqrt(Math.max(0.2, n.velocity)) * 116))
+          );
           try {
             ch.drumKit.start({
-              note: mapDrumMidiToPad(n.midi),
+              note: mapDrumMidiToLm2Sample(n.midi),
               time: when,
               velocity: vel,
             });
@@ -442,7 +643,9 @@ export class BandScorePlayer {
       const inst = ch.instruments.get(gmProgramToSoundfontName(n.program, n.role));
       if (!inst) continue;
 
-      const vel = Math.round(Math.max(85, Math.min(125, Math.sqrt(Math.max(0.2, n.velocity)) * 122)));
+      const vel = Math.round(
+        Math.max(85, Math.min(125, Math.sqrt(Math.max(0.2, n.velocity)) * 122))
+      );
       try {
         inst.start({
           note: n.midi,
@@ -457,14 +660,40 @@ export class BandScorePlayer {
   };
 
   async play(startMs: number, playbackRate = 1.0): Promise<void> {
-    if (this.notes.length === 0) return;
+    if (this.notes.length === 0 && !this.rawMidiBinary) return;
     this.pause();
     const myToken = ++this.playToken;
+    this.playbackRate = Math.max(0.25, Math.min(2, playbackRate));
 
+    // PRIMARY: Real SF2 AudioWorklet MIDI synthesizer (runs on audio thread, zero stutter!)
+    if (this.rawMidiBinary) {
+      const ok = await this.ensureSf2Ready();
+      if (myToken !== this.playToken) return;
+      if (ok && this.sf2Seq) {
+        this.applySf2ChannelMutes();
+        this.sf2Seq.playbackRate = this.playbackRate;
+        this.isPlaying = true;
+        if (startMs < 0) {
+          this.sf2Seq.currentTime = 0;
+          const waitMs = Math.round(Math.abs(startMs) / this.playbackRate);
+          this.sf2StartDelayTimer = window.setTimeout(() => {
+            this.sf2StartDelayTimer = null;
+            if (myToken !== this.playToken || !this.isPlaying || !this.sf2Seq) return;
+            this.sf2Seq.currentTime = 0;
+            this.sf2Seq.play();
+          }, waitMs);
+        } else {
+          this.sf2Seq.currentTime = startMs / 1000;
+          this.sf2Seq.play();
+        }
+        return;
+      }
+    }
+
+    // FALLBACK: smplr (for MusicXML-only songs without .mid)
     await this.ensureChannelsLoaded();
     if (myToken !== this.playToken || !this.ctx) return;
 
-    this.playbackRate = Math.max(0.25, Math.min(2, playbackRate));
     this.startSongMs = startMs;
     this.startAudioTime = this.ctx.currentTime;
     this.nextNoteIdx = this.findIndexForMs(Math.max(0, startMs));
@@ -475,9 +704,32 @@ export class BandScorePlayer {
   }
 
   syncClock(songMs: number, forceSeek = false) {
-    if (!this.isPlaying || !this.ctx) return;
+    if (!this.isPlaying) return;
+
+    if (this.sf2Ready && this.sf2Seq) {
+      if (songMs < 0) {
+        if (forceSeek) {
+          void this.play(songMs, this.playbackRate);
+        }
+        return;
+      }
+      if (this.sf2StartDelayTimer !== null) {
+        if (forceSeek) {
+          void this.play(songMs, this.playbackRate);
+        }
+        return;
+      }
+      const drift = Math.abs(songMs - this.sf2Seq.currentTime * 1000);
+      if (!forceSeek && drift <= 350) return;
+      this.sf2Seq.currentTime = Math.max(0, songMs / 1000);
+      if (this.sf2Seq.paused) {
+        this.sf2Seq.play();
+      }
+      return;
+    }
+
+    if (!this.ctx) return;
     const drift = Math.abs(songMs - this.getCurrentSongMs());
-    // High 600ms tolerance prevents Chrome <audio>.currentTime jitter from cutting voices mid-song
     if (!forceSeek && drift <= 600) return;
 
     this.stopAllVoices();
@@ -500,6 +752,17 @@ export class BandScorePlayer {
   dispose() {
     this.pause();
     this.disposeChannels();
+    if (this.sf2Synth) {
+      try {
+        this.sf2Synth.destroy();
+      } catch {
+        // ignore
+      }
+      this.sf2Synth = null;
+    }
+    this.sf2Seq = null;
+    this.sf2Ready = false;
+    this.rawMidiBinary = null;
     this.notes = [];
     if (this.masterGain) {
       try {

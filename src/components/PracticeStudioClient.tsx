@@ -707,6 +707,9 @@ export function PracticeStudioClient({ song }: PracticeStudioClientProps) {
           if (!cancelled && midiScore.notes.length > 0) {
             const bp = new BandScorePlayer();
             bp.setNotes(midiScore.notes, true);
+            const trackChMap: Record<string, number[]> = {};
+            for (const t of midiScore.tracks) trackChMap[t.trackId] = t.channels;
+            bp.setMidiBinary(midiBuf, trackChMap);
             bandPlayerRef.current = bp;
             void bp.preload();
             loadedBandFromMidi = true;

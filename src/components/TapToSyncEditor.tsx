@@ -245,10 +245,14 @@ export function TapToSyncEditor({
       if (cancelled || !asset) return;
       let notes: BandScoreNote[] = [];
       let isMidi = false;
+      let rawMidiBuf: ArrayBuffer | null = null;
+      const trackChMap: Record<string, number[]> = {};
       if (asset.midiBlob) {
         try {
-          const parsedMidi = parseMidiFile(await asset.midiBlob.arrayBuffer());
+          rawMidiBuf = await asset.midiBlob.arrayBuffer();
+          const parsedMidi = parseMidiFile(rawMidiBuf);
           notes = parsedMidi.notes;
+          for (const t of parsedMidi.tracks) trackChMap[t.trackId] = t.channels;
           isMidi = true;
         } catch {
           // fallback to MusicXML
@@ -271,6 +275,9 @@ export function TapToSyncEditor({
         setMidiMiniNotes(notes);
         const bp = new BandScorePlayer();
         bp.setNotes(notes, isMidi);
+        if (rawMidiBuf && isMidi) {
+          bp.setMidiBinary(rawMidiBuf, trackChMap);
+        }
         midiPlayerRef.current = bp;
         void bp.preload();
       }
