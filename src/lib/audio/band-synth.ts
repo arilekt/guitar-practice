@@ -23,6 +23,8 @@ export class BandScorePlayer {
   private rhythmInst: Soundfont | null = null;
   private leadInst: Soundfont | null = null;
   private bassInst: Soundfont | null = null;
+  private pianoInst: Soundfont | null = null;
+  private vocalInst: Soundfont | null = null;
   private loadingPromise: Promise<void> | null = null;
 
   private startAudioTime = 0;
@@ -88,14 +90,18 @@ export class BandScorePlayer {
 
     const dest = this.bandGain;
     this.loadingPromise = (async () => {
-      const [rhythm, lead, bass] = await Promise.all([
+      const [rhythm, lead, bass, piano, vocal] = await Promise.all([
         new Soundfont(ctx, { instrument: "acoustic_guitar_steel", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
         new Soundfont(ctx, { instrument: "overdriven_guitar", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
         new Soundfont(ctx, { instrument: "electric_bass_finger", kit: "FluidR3_GM", volume: 127, destination: dest }).load,
+        new Soundfont(ctx, { instrument: "acoustic_grand_piano", kit: "FluidR3_GM", volume: 110, destination: dest }).load,
+        new Soundfont(ctx, { instrument: "tenor_sax", kit: "FluidR3_GM", volume: 105, destination: dest }).load,
       ]);
       this.rhythmInst = rhythm;
       this.leadInst = lead;
       this.bassInst = bass;
+      this.pianoInst = piano;
+      this.vocalInst = vocal;
     })();
 
     try {
@@ -221,12 +227,8 @@ export class BandScorePlayer {
       const n = this.notes[this.nextNoteIdx];
       if (n.timeMs > horizonSongMs) break;
 
-      // Respect per-track Mixer mute/solo selection
+      // Respect per-track Mixer mute/solo selection (when null, play full MIDI including melody & piano like Media Player)
       if (this.enabledTrackIds && n.trackId && !this.enabledTrackIds.has(n.trackId)) {
-        this.nextNoteIdx++;
-        continue;
-      }
-      if (!this.enabledTrackIds && (n.role === "vocals" || n.role === "other")) {
         this.nextNoteIdx++;
         continue;
       }
@@ -281,7 +283,9 @@ export class BandScorePlayer {
       const offsetSec = (n.timeMs - currentSongMs) / (1000 * this.playbackRate);
       if (offsetSec < -0.05) continue;
       const when = Math.max(ctx.currentTime + 0.005, ctx.currentTime + offsetSec);
-      const durSec = Math.max(0.05, Math.min(2.5, n.durationMs / (1000 * this.playbackRate)));
+      // Add natural +0.18s sustain/release tail so notes ring smoothly like GM Media Player (no staccato chopping)
+      const rawDurSec = n.durationMs / (1000 * this.playbackRate);
+      const durSec = Math.max(0.24, Math.min(3.5, rawDurSec + 0.18));
 
       if (n.role === "drums") {
         this.scheduleDrumHit(ctx, when, n.midi, n.velocity);
@@ -301,11 +305,16 @@ export class BandScorePlayer {
           ? this.bassInst
           : n.role === "lead"
           ? this.leadInst
+          : n.role === "vocals"
+          ? this.vocalInst
+          : n.role === "other"
+          ? this.pianoInst
           : this.rhythmInst;
       if (!inst) continue;
 
+      const roleGain = n.role === "vocals" ? 0.72 : n.role === "other" ? 0.8 : 1.0;
       const gain = Math.round(
-        Math.max(12, Math.min(120, n.velocity * this.masterVolume * 100))
+        Math.max(24, Math.min(127, n.velocity * roleGain * 115))
       );
       try {
         inst.start({
@@ -347,6 +356,8 @@ export class BandScorePlayer {
       this.rhythmInst?.stop();
       this.leadInst?.stop();
       this.bassInst?.stop();
+      this.pianoInst?.stop();
+      this.vocalInst?.stop();
     } catch {
       // ignore
     }
@@ -366,6 +377,8 @@ export class BandScorePlayer {
       this.rhythmInst?.stop();
       this.leadInst?.stop();
       this.bassInst?.stop();
+      this.pianoInst?.stop();
+      this.vocalInst?.stop();
     } catch {
       // ignore
     }

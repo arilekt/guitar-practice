@@ -269,7 +269,7 @@ export function parseMidiFile(buffer: ArrayBuffer): ParsedMidiScore {
         velocity: rn.velocity,
         role,
         trackId: rt.trackId,
-        isMuted: !rt.isDrum && durationMs <= 65 && rn.velocity < 0.55,
+        isMuted: false,
       });
     }
   }
